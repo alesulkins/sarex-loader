@@ -53,6 +53,39 @@ def validate_filename_numbers(values: object) -> dict[str, str]:
     return dict(values)
 
 
+class NumberSuffixGuard:
+    """Veto truncated compound numbers without rejecting unrelated inspections.
+
+    Normalization here can only block a match, never authorize one. Inspect the
+    bounded filename suffixes, not every registry row for every PDF.
+    """
+
+    def __init__(self, numbers, separator):
+        self.separator = validate_separator(separator)
+        self.conflicts = {self._key(n) for n in numbers
+                          if isinstance(n, str) and separator in n}
+
+    def _key(self, number):
+        prefix, found, suffix = number.rpartition(self.separator)
+        if found and re.fullmatch(r' +[0-9]+', suffix):
+            number = prefix + self.separator + suffix.lstrip(' ')
+        return collision_key(number.lstrip(' '))
+
+    def matches(self, filename):
+        if not self.conflicts or not filename.lower().endswith('.pdf'):
+            return False
+        stem = filename[:-4]
+        start = stem.find(self.separator)
+        while start >= 0:
+            suffix = stem[start + len(self.separator):]
+            if self.separator not in suffix:
+                break
+            if self._key(suffix) in self.conflicts:
+                return True
+            start = stem.find(self.separator, start + 1)
+        return False
+
+
 class InspectionIndex:
     """Build once in O(N + diagnostics); exact (registry_type, number) hash lookups.
 
@@ -199,13 +232,8 @@ def build_match_report(index: InspectionIndex, entries, kind: str, separator: st
                        filename_numbers: dict[str, str] | None = None) -> dict:
     validate_separator(separator)
     explicit = validate_filename_numbers(filename_numbers)
-    # Otherwise a real number like 12-34 could silently become the different number 34.
-    # Reject the rule before scanning; choosing a different literal boundary is explicit.
-    if any(c['registry_type'] == kind and isinstance(c['number'], str)
-           and separator in c['number'] for c in index.candidates):
-        raise ValidationError(
-            'Разделитель встречается внутри номера реестра; выберите другое явное правило.'
-        )
+    guard = NumberSuffixGuard((c['number'] for c in index.candidates
+                               if c['registry_type'] == kind), separator)
     files = []
     duplicates = []
     buckets = {name: defaultdict(list) for name in ('number', 'sha256', 'inode', 'unicode_name')}
@@ -214,6 +242,13 @@ def build_match_report(index: InspectionIndex, entries, kind: str, separator: st
         number = (explicit[entry['filename']] if entry['filename'] in explicit
                   else extracted)
         reason = entry['reason'] or (None if number is not None else 'SUFFIX_RULE_MISMATCH')
+        conflict = guard.matches(entry['filename']) or (
+            isinstance(number, str) and separator in number)
+        if conflict:
+            # Do not attach the partial suffix to a different Excel row or let
+            # this file enter the NOT_FOUND local-movement plan.
+            number = None
+            reason = reason or 'NUMBER_SEPARATOR_CONFLICT'
         category, group = ('INVALID_FILENAME', None) if reason else index.lookup(kind, number)
         members = selected_candidates(index, group, entry['filename'])
         if (category == 'AMBIGUOUS' and len(members) == 1
@@ -223,9 +258,13 @@ def build_match_report(index: InspectionIndex, entries, kind: str, separator: st
         item = {**entry, 'registry_type': kind, 'number': number, 'category': category,
                 'candidate_group': group, 'duplicate_groups': [],
                 'reasons': [reason] if reason else [], 'proposed_path': None}
+        if conflict:
+            item['extracted_number'] = extracted
+            if 'NUMBER_SEPARATOR_CONFLICT' not in item['reasons']:
+                item['reasons'].append('NUMBER_SEPARATOR_CONFLICT')
         if group is not None and members is not index.groups[group]['candidate_ids']:
             item['selected_candidate_ids'] = list(members)
-        if entry['filename'] in explicit:
+        if entry['filename'] in explicit and not conflict:
             item['number_evidence'] = 'EXPLICIT_FILENAME_MAPPING'
             item['extracted_number'] = extracted
             if extracted != number and (kind, extracted) in index.by_key:

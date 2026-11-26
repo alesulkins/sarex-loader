@@ -12,7 +12,7 @@ from sarex_loader.excel_copy import URLUpdate, make_url_copy
 from sarex_loader.file_safety import read_snapshot
 from sarex_loader.folder_resolver import collision_key
 from sarex_loader.gateway_models import MAX_GATEWAY_NODES, parse_gateway_search_documents
-from sarex_loader.matching import extract_number, pdf_calendar_date
+from sarex_loader.matching import NumberSuffixGuard, extract_number, pdf_calendar_date
 from sarex_loader.monthly_folders import filename_date_check
 from sarex_loader.pdf_route_guard import VERSION as PDF_ROUTE_VERSION
 from sarex_loader.pdf_route_guard import destination_check, filename_route_checks
@@ -20,7 +20,7 @@ from sarex_loader.reports import _write_bundle
 from sarex_loader.safety import ValidationError
 
 STATUSES = ('EXISTING_URL', 'MATCHED', 'AMBIGUOUS', 'NOT_FOUND_IN_EXPORT',
-            'NOT_COVERED_BY_EXPORT', 'INVALID_DATA')
+            'NOT_COVERED_BY_EXPORT', 'INVALID_DATA', 'NUMBER_SEPARATOR_CONFLICT')
 NUMBER_DUPLICATES = {'DUPLICATE_NUMBER', 'DUPLICATE_FOLDER_NUMBER',
                      'DUPLICATE_EXACT_DATE_NUMBER', 'DUPLICATE_NORMALIZATION_COLLISION'}
 
@@ -90,8 +90,9 @@ def _exports(config):
     return documents, covered, metadata, overlap
 
 
-def _pdf_index(config, documents, covered):
+def _pdf_index(config, documents, covered, guards):
     groups, normalized = defaultdict(list), defaultdict(set)
+    blocked_numbers = set()
     stats = {i: {'folder_id': i, 'covered': i in covered, 'pdf_count': 0,
                  'invalid_pdf_names': 0, 'excel_rows': 0, 'empty_url_rows': 0,
                  'covered_empty_url_rows': 0,
@@ -110,9 +111,13 @@ def _pdf_index(config, documents, covered):
         if number is None:
             stats[folder]['invalid_pdf_names'] += 1
             continue
+        if guards[kind].matches(d.name) or config.separator in number:
+            blocked_numbers.add((folder, collision_key(number)))
+            stats[folder]['invalid_pdf_names'] += 1
+            continue
         groups[(folder, number)].append(d.id)
         normalized[(folder, collision_key(number))].add(number)
-    return groups, normalized, stats
+    return groups, normalized, stats, blocked_numbers
 
 
 def _records(config, registries):
@@ -134,14 +139,14 @@ def _records(config, registries):
             context = (registry['registry_type'], record['office'], record['contractor'],
                        record['month'])
             number = record['number']
-            # Do not select a suffix grammar that can truncate an actual registry number.
             bad_number = not isinstance(number, str) or not number
-            if not bad_number and config.separator in number:
-                raise ValidationError('Разделитель встречается внутри номера реестра.')
+            number_problem = ('NUMBER_SEPARATOR_CONFLICT'
+                              if not bad_number and config.separator in number else None)
             item = {'source': source, 'record': record,
                     'folder': contexts.get(context), 'context': context,
                     'invalid': blocked or (record['sheet'], record['row']) in invalid
-                    or bad_number or not record.get('id_key')}
+                    or bad_number or bool(number_problem) or not record.get('id_key'),
+                    'number_problem': number_problem}
             entries.append(item)
             if not bad_number:
                 groups[(*context, number)].append(item)
@@ -191,7 +196,12 @@ def run_recovery(config, *, output_dir=None, write_copy=False, expected_plan_sha
         metadata, overlap = tree_index.metadata, tree_index.overlap
     else:
         documents, covered, metadata, overlap = _exports(config)
-    pdfs, pdf_normalized, folder_stats = _pdf_index(config, documents, covered)
+    guards = {kind: NumberSuffixGuard(
+        (r['number'] for registry in registries if registry['registry_type'] == kind
+         for r in registry['records']), config.separator)
+        for kind in {r['registry_type'] for r in registries}}
+    pdfs, pdf_normalized, folder_stats, blocked_numbers = _pdf_index(
+        config, documents, covered, guards)
     entries, rows, row_normalized = _records(config, registries)
     # Explicit aliases or shared office/month layouts may merge source contexts.
     # A number occurring twice in that destination must never select the same PDF.
@@ -260,6 +270,9 @@ def run_recovery(config, *, output_dir=None, write_copy=False, expected_plan_sha
                 row_checks.append(check)
         if not is_empty:
             status = 'EXISTING_URL'
+        elif item['number_problem'] or destination_key in blocked_numbers:
+            status = 'NUMBER_SEPARATOR_CONFLICT'
+            row_problem = status
         elif item['invalid']:
             status = 'INVALID_DATA'
         elif (not context_unique
@@ -320,7 +333,7 @@ def run_recovery(config, *, output_dir=None, write_copy=False, expected_plan_sha
             'exports': [(e['sha256'], e['folder_ids']) for e in config.exports],
             'folders': config.folders, 'separator': config.separator, 'numbers': config.numbers,
             'candidates': candidates, 'summary': summary,
-            'url_contract_confirmed': config.url_contract_confirmed, 'algorithm': 1}
+            'url_contract_confirmed': config.url_contract_confirmed, 'algorithm': 2}
     if require_complete_children:
         seal['require_complete_children'] = True
         seal['observed_candidates_pending_completeness'] = observed_candidates

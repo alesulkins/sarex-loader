@@ -5,6 +5,7 @@ import re
 import sys
 
 LABELS = {
+    "NUMBER_SEPARATOR_CONFLICT": "Нестандартный номер инспекции: разделитель внутри номера",
     "UPLOADED_URL_SAVE_FAILED": (
         "PDF подтверждён в Sarex, но сохранение URL в Excel не подтверждено. "
         "Сохраните журнал: повтор должен восстановить ссылку без новой загрузки"

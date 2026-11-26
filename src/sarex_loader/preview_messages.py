@@ -7,6 +7,11 @@ def explain_file(file):
     messages = []
     candidates = file.get('excel_candidates', [])
     reasons = set(file.get('reasons', []))
+    if 'NUMBER_SEPARATOR_CONFLICT' in reasons:
+        messages.append('Полный номер инспекции нельзя однозначно выделить текущим правилом: '
+                        'например, 12-34 нельзя считать номером 34. Файл пропущен и остаётся '
+                        'на месте. Не удаляйте символы номера; требуется отдельное правило '
+                        'сопоставления.')
     for row in candidates:
         for field, label in (('office', 'офис'), ('contractor', 'подрядчик'),
                              ('number', 'номер инспекции'), ('date', 'дата инспекции')):

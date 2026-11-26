@@ -170,7 +170,9 @@ def run_full_preview(config, pdf_roots, output, *, confirmed_missing=(), flat=Fa
     for file in files:
         candidates = file['excel_candidates']
         candidate = candidates[0] if len(candidates) == 1 else None
-        file.update(status=file['category'], status_description=describe(file['category']),
+        status = ('NUMBER_SEPARATOR_CONFLICT' if 'NUMBER_SEPARATOR_CONFLICT' in file['reasons']
+                  else file['category'])
+        file.update(status=status, status_description=describe(status),
                     folder_id=None, parent_id=None, full_path='', need_folder=False,
                     folder_status=None, ready_to_upload=False, ready_by_metadata=False,
                     remote_document_ids=[], date_conflict=None)
@@ -276,6 +278,8 @@ def run_full_preview(config, pdf_roots, output, *, confirmed_missing=(), flat=Fa
                          'missing_month_unconfirmed': sum(f['folder_status']
                              == 'MONTH_ABSENCE_UNVERIFIED' for f in files),
                          'date_conflicts': sum(bool(f['date_conflict']) for f in files),
+                         'number_format_conflicts': sum('NUMBER_SEPARATOR_CONFLICT' in f['reasons']
+                                                        for f in files),
                          'problem_files': sum(f['category'] != 'MATCHED'
                              or bool(f['date_conflict']) for f in files)},
               'files': files, 'planned_folders': list(planned_folders.values()),
@@ -372,6 +376,7 @@ def preview_payloads(report):
               'requires_folder': 'Подтверждённо требуется месячная папка',
               'missing_month_unconfirmed': 'Отсутствие месяца не подтверждено',
               'date_conflicts': 'Конфликт даты PDF и Excel', 'problem_files': 'Проблемные файлы',
+              'number_format_conflicts': 'Нестандартный номер инспекции',
               'uploaded': 'Загружено PDF', 'urls_written': 'URL сохранены в Excel',
               'already_confirmed': 'Подтверждены повторно без загрузки'}
     if report.get('mode') == 'PRODUCTION_UPLOAD':

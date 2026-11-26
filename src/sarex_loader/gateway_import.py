@@ -14,6 +14,7 @@ from sarex_loader.gateway_models import (
 )
 from sarex_loader.matching import (
     InspectionIndex,
+    NumberSuffixGuard,
     extract_number,
     validate_filename_numbers,
     validate_separator,
@@ -31,11 +32,13 @@ class GatewaySearchIndex:
     """
 
     def __init__(self, documents: GatewayDocuments[GatewaySearchDocument], kind: str,
-                 root_id: int, separator: str, filename_numbers: dict | None):
+                 root_id: int, separator: str, filename_numbers: dict | None,
+                 registry_numbers=()):
         if not valid_id(root_id) or kind not in {'sk', 'vk', 'geodetic'}:
             raise ValidationError('Нужны допустимые тип реестра и ID корневой папки.')
         validate_separator(separator)
         explicit = validate_filename_numbers(filename_numbers)
+        guard = NumberSuffixGuard(registry_numbers, separator)
         self.by_id = {d.id: d for d in documents.documents}
         self.root_id, self.kind = root_id, kind
         self.folder_lookups = self.number_lookups = 0
@@ -88,6 +91,10 @@ class GatewaySearchIndex:
                 })
             group_id = self._numbers[key]
             group = self.document_groups[group_id]
+            if guard.matches(document.name) or separator in number:
+                group['ambiguous'] = True
+                self.issues.append({'document_id': document.id,
+                                    'code': 'NUMBER_SEPARATOR_CONFLICT'})
             group['document_ids'].append(document.id)
             group['candidate_urls'].append(f'https://lk.sarex.io/documentations/{document.id}')
             normalized_numbers[(parent_id, collision_key(number))].append(group_id)
@@ -163,11 +170,9 @@ def import_gateway_candidates(config) -> dict:
                         config.contractor_folders, config.inspection_folder)
     registry = audit_registry(config)
     inspections = InspectionIndex([registry], {config.inspection_type: rules})
-    if any(isinstance(c['number'], str) and config.filename_separator in c['number']
-           for c in inspections.candidates):
-        raise ValidationError('Разделитель встречается внутри номера реестра; нужно явное правило.')
     index = GatewaySearchIndex(documents, config.inspection_type, int(config.target_folder_id),
-                               config.filename_separator, config.filename_numbers)
+                               config.filename_separator, config.filename_numbers,
+                               (c['number'] for c in inspections.candidates))
     rows = []
     for candidate in inspections.candidates:
         row = {k: candidate[k] for k in ('sheet', 'row', 'registry_type', 'id', 'number')}
@@ -175,6 +180,10 @@ def import_gateway_candidates(config) -> dict:
                     'candidate_group': None, 'selected_document_id': None})
         if candidate['existing_url']:
             row['status'] = 'EXISTING_URL'
+        elif (isinstance(candidate['number'], str)
+              and config.filename_separator in candidate['number']):
+            row['status'] = 'INVALID_REGISTRY_DATA'
+            row['reason'] = 'NUMBER_SEPARATOR_CONFLICT'
         elif candidate['reasons'] or config.inspection_type in inspections.blocked_types:
             row['status'] = 'INVALID_REGISTRY_DATA'
         else:

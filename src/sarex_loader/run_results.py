@@ -96,6 +96,8 @@ def execute_with_reports(worker, command, profile, excel, root_url, results, set
                   'requires_folder': 'Требуется месячная папка',
                   'missing_month_unconfirmed': 'Отсутствие месяца не подтверждено',
                   'date_conflicts': 'Конфликты дат', 'problem_files': 'Проблемные PDF',
+                  'number_format_conflicts': 'Нестандартный номер инспекции',
+                  'NUMBER_SEPARATOR_CONFLICT': 'Нестандартный номер инспекции',
                   'MATCHED': 'Однозначное совпадение', 'AMBIGUOUS': 'Неоднозначное совпадение',
                   'NOT_FOUND': 'Не найдено', 'SKIPPED': 'Пропущено',
                   'uploaded': 'Загружено PDF', 'urls_written': 'Записано URL',
