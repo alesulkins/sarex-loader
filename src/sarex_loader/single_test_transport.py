@@ -210,7 +210,7 @@ class SingleTestHTTPSTransport(ReadOnlyHTTPSTransport):
         if (state not in {'PLANNED', 'ATTACHED', *BATCH_DOCUMENT_STATES} and not (
                 url_only and state == 'OUTCOME_UNKNOWN' and valid_id(identifier))
                 or url_only and not valid_id(identifier)
-                or not url_only and any(c['state'] not in {
+                or not url_only and production is None and any(c['state'] not in {
                     'PLANNED', 'BLOCKED', 'ATTACHED', *BATCH_DOCUMENT_STATES}
                     for c in journal.checkpoints().values())
                 or state == 'PLANNED' and any(c['state'] == 'DOCUMENT_CREATED'

@@ -7,6 +7,14 @@ def explain_file(file):
     messages = []
     candidates = file.get('excel_candidates', [])
     reasons = set(file.get('reasons', []))
+    if 'OUTCOME_UNKNOWN_QUARANTINED' in reasons:
+        messages.append('С этим PDF связана прежняя неопределённая операция CREATE_BUNDLE. '
+                        'Она изолирована без сброса прежней записи; файл не отправляется '
+                        'и не перемещается. Остальные независимые PDF могут обрабатываться.')
+    for failure in file.get('upload_errors', []):
+        messages.append(f"Этап {failure.get('stage')}; код {failure['code']}; "
+                        f"HTTP {failure.get('http_status') or 'не получен'}; "
+                        f"состояние {failure.get('state')}. Повтор POST не выполнялся.")
     if 'NUMBER_SEPARATOR_CONFLICT' in reasons:
         messages.append('Полный номер инспекции нельзя однозначно выделить текущим правилом: '
                         'например, 12-34 нельзя считать номером 34. Файл пропущен и остаётся '

@@ -674,6 +674,7 @@ def _execute_batch(config, options, report, operations, journal, recover, docume
             else:
                 _verify_sources(config, report['registry'], report['matching']['files'],
                                 report['pdf_directory_identity'])
+        transport = None
         try:
             verify()
             transport = SingleTestHTTPSTransport.for_batch(
@@ -731,7 +732,19 @@ def _execute_batch(config, options, report, operations, journal, recover, docume
                 result.setdefault('get_verified_documents', {})[key] = (
                     transport.response_diagnostic['verified_document'])
         except (ApiError, ValidationError) as exc:
-            result['errors'].append({'operation': key, 'code': str(exc)})
+            checkpoint = journal.checkpoint(key)
+            diagnostic = transport.response_diagnostic if transport is not None else {}
+            status = exc.status if isinstance(exc, ApiError) else None
+            status = status if status is not None else diagnostic.get('http_status')
+            if type(status) is not int or not 100 <= status <= 599:
+                status = None
+            stage = diagnostic.get('stage') or checkpoint['phase'] or 'PREFLIGHT'
+            result['errors'].append({'operation': key, 'code': str(exc),
+                                     'filename': item['filename'], 'stage': stage,
+                                     'http_status': status, 'state': checkpoint['state']})
+            print(f"Ошибка обработки PDF «{item['filename']}»: этап {stage}; "
+                  f"код {exc}; HTTP {status if status is not None else 'не получен'}; "
+                  f"состояние {checkpoint['state']}. Повтор POST не выполнялся.")
             if (production is not None and isinstance(exc, ApiError)
                     and journal.checkpoint(key)['state'] == 'PLANNED'):
                 # A failed read/source check before any POST affects this PDF only.

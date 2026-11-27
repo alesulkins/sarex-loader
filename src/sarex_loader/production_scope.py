@@ -6,7 +6,7 @@ from datetime import date
 from pathlib import Path
 
 from sarex_loader.api_models import parse_document
-from sarex_loader.folder_resolver import safe_component
+from sarex_loader.folder_resolver import collision_key, safe_component
 from sarex_loader.journal import BATCH_CONFIRMATION_POLICY, fingerprint
 from sarex_loader.recursive_gateway import PROFILE_ROOTS
 from sarex_loader.safety import ValidationError
@@ -86,12 +86,57 @@ def validate_item(item):
     return root, tuple(path)
 
 
+def isolated_bundle_intents(journal, *, active_key=None):
+    """Read-only quarantine of pre-PDF unknowns; never settle or replay an intent.
+
+    Only CREATE_BUNDLE without any saved response ID is eligible. All later,
+    partially confirmed or unrecognized states retain the global stop.
+    The currently executing intent is allowed to progress within its transport.
+    """
+    pending = {}
+    for key, checkpoint in journal.checkpoints().items():
+        state = checkpoint['state']
+        if state in {'PLANNED', 'ATTACHED', 'DOCUMENT_CREATED', 'DOCUMENT_VERIFIED'}:
+            continue
+        if key == active_key and state in {'IN_FLIGHT', 'BUNDLE_CREATED', 'FILE_SENT', 'FINISHED'}:
+            continue
+        if (state != 'OUTCOME_UNKNOWN' or checkpoint['phase'] != 'CREATE_BUNDLE'
+                or checkpoint['bundle_id'] is not None or checkpoint['document_id'] is not None
+                or journal.response_candidates(key)):
+            raise ValidationError('OUTCOME_UNKNOWN_OR_INCOMPLETE: нужна сверка журнала; '
+                                  'POST запрещён.')
+        item = journal.operation(key)
+        validate_item(item)
+        if key not in {operation_key(item), legacy_operation_key(item)}:
+            raise ValidationError('Неоднозначный ключ неопределённой операции.')
+        pending[key] = item
+    return pending
+
+
+def quarantine_conflicts(item, pending):
+    """Block renamed/copied PDFs and changed dates/routes, not only the old key.
+
+    Name and checksum vetoes span profiles. The number veto spans every date
+    within its registry. Normalization can only prohibit an operation.
+    """
+    def text(value):
+        return collision_key(value) if isinstance(value, str) else None
+
+    return [key for key, previous in pending.items() if (
+        item.get('pdf_sha256') and item['pdf_sha256'] == previous['pdf_sha256']
+        or text(item.get('filename')) == text(previous['filename'])
+        or item.get('registry_type') == previous['registry_type']
+        and text(previous['number']) in {
+            text(item.get('number')), text(item.get('extracted_number'))})]
+
+
 @dataclass(frozen=True)
 class ProductionScope:
     root_id: int
     root_path: tuple
     approved: dict
     plan_sha256: str
+    quarantined_keys: frozenset = frozenset()
 
     def validate(self, journal, key):
         if (
@@ -104,8 +149,10 @@ class ProductionScope:
         root, path = validate_item(journal.operation(key))
         if root != self.root_id or path[: len(self.root_path)] != self.root_path:
             raise ValidationError("Папка находится вне выбранного корня.")
-        if any(c["state"] == "OUTCOME_UNKNOWN" for c in journal.checkpoints().values()):
-            raise ValidationError("OUTCOME_UNKNOWN: новые POST запрещены.")
+        pending = isolated_bundle_intents(journal, active_key=key)
+        if (pending.keys() - self.quarantined_keys
+                or quarantine_conflicts(self.approved[key], pending)):
+            raise ValidationError('OUTCOME_UNKNOWN: эта отправка запрещена; нужна сверка.')
         return path[-1], path
 
     def verify_root(self, value):

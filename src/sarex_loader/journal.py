@@ -320,8 +320,10 @@ class Journal:
         """
         from sarex_loader.production_scope import (
             CONTEXT,
+            isolated_bundle_intents,
             journal_path,
             operation_key,
+            quarantine_conflicts,
             stored_identity_keys,
             validate_item,
         )
@@ -331,16 +333,16 @@ class Journal:
         previous = self._db.execute("SELECT value FROM meta WHERE key='context'").fetchone()
         if previous not in (None, (fingerprint(CONTEXT),)):
             raise ValidationError('Исторический журнал нельзя использовать как рабочий.')
-        if any(c['state'] not in {'PLANNED', 'ATTACHED', *BATCH_DOCUMENT_STATES}
-               for c in self.checkpoints().values()):
-            raise ValidationError('OUTCOME_UNKNOWN_OR_INCOMPLETE: нужна сверка журнала; '
-                                  'POST запрещён.')
+        pending = isolated_bundle_intents(self)
         additions = []
         stored_operations = {key: json.loads(payload) for key, payload in self._db.execute(
             'SELECT key,payload FROM operations')}
         identities = stored_identity_keys(stored_operations)
         for key, item in operations.items():
             validate_item(item)
+            if quarantine_conflicts(item, pending):
+                raise ValidationError('OUTCOME_UNKNOWN: повтор или замена изолированного '
+                                      'PDF запрещены.')
             identity = operation_key(item)
             if key != identities.get(identity, identity):
                 raise ValidationError('Неверный постоянный ключ инспекции.')

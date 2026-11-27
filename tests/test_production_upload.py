@@ -194,8 +194,9 @@ def test_unknown_never_replays(sample, https_mock):
     https_mock.responses = sequence(sample)[:3] + [wire(status=500)]
     result = run("сбой")
     assert result["stopped"] and post_count(https_mock) == 1
-    with pytest.raises(ValidationError, match="OUTCOME_UNKNOWN"):
-        run("повтор")
+    repeated = run("повтор")
+    assert repeated['uploaded'] == 0 and len(repeated['quarantined']) == 1
+    assert repeated['files'][0]['status'] == 'OUTCOME_UNKNOWN_QUARANTINED'
     assert post_count(https_mock) == 1
 
 

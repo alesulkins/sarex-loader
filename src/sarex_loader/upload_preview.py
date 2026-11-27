@@ -377,6 +377,7 @@ def preview_payloads(report):
               'missing_month_unconfirmed': 'Отсутствие месяца не подтверждено',
               'date_conflicts': 'Конфликт даты PDF и Excel', 'problem_files': 'Проблемные файлы',
               'number_format_conflicts': 'Нестандартный номер инспекции',
+              'quarantined_operations': 'Изолировано прежних операций; требуется сверка',
               'uploaded': 'Загружено PDF', 'urls_written': 'URL сохранены в Excel',
               'already_confirmed': 'Подтверждены повторно без загрузки'}
     if report.get('mode') == 'PRODUCTION_UPLOAD':

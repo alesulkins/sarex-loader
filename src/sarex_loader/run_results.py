@@ -102,6 +102,7 @@ def execute_with_reports(worker, command, profile, excel, root_url, results, set
                   'NOT_FOUND': 'Не найдено', 'SKIPPED': 'Пропущено',
                   'uploaded': 'Загружено PDF', 'urls_written': 'Записано URL',
                   'already_confirmed': 'Повторно проверено без загрузки'}
+        labels['quarantined_operations'] = 'Изолировано прежних операций; требуется сверка'
         lines = ['# Итоги ' + profile.upper(), '',
                  'Режим: ' + ('проверка PDF без загрузки' if command == 'preview'
                               else 'загрузка по подтверждённому плану' if command == 'load'

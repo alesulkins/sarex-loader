@@ -120,7 +120,7 @@ def test_batch_excel_failure_reconciles_then_continues(sample, https_mock, monke
 
 
 def test_batch_unknown_second_post_never_replayed(sample, https_mock):
-    run, _, _, _, _, excel, pdf = sample
+    run, _, tree, _, _, excel, pdf = sample
     documents = batch(sample, 3)
     https_mock.responses = (responses(sample, documents[0])
                             + responses(sample, documents[1])[:3] + [wire(status=500)])
@@ -130,11 +130,18 @@ def test_batch_unknown_second_post_never_replayed(sample, https_mock):
     with Journal(scope.journal_path(), [pdf.parent]) as journal:
         before = journal.checkpoints()
         assert sum(c['state'] == 'OUTCOME_UNKNOWN' for c in before.values()) == 1
-    with pytest.raises(ValidationError, match='OUTCOME_UNKNOWN'):
-        run('повтор-неопределенного')
-    assert post_count(https_mock) == 5
+        unknown_key, = [k for k,c in before.items() if c['state'] == 'OUTCOME_UNKNOWN']
+        evidence = journal.response_candidates(unknown_key)
+    add_remote(tree, documents[:1])
+    https_mock.responses = responses(sample, documents[2])
+    repeated = run('повтор-неопределенного')
+    assert repeated['uploaded'] == repeated['urls_written'] == 1
+    assert len(repeated['quarantined']) == 1
+    assert post_count(https_mock) == 9
+    assert urls(excel)[1] is None
     with Journal(scope.journal_path(), [pdf.parent]) as journal:
-        assert journal.checkpoints() == before
+        assert journal.checkpoint(unknown_key) == before[unknown_key]
+        assert journal.response_candidates(unknown_key) == evidence
 
 
 def test_batch_invalid_later_excel_target_blocks_before_first_post(sample, https_mock, monkeypatch):
@@ -316,8 +323,9 @@ def test_legacy_unknown_blocks_even_a_different_date(sample, https_mock, monkeyp
         key, = before
         evidence = journal.response_candidates(key)
     same_number_batch(sample)
-    with pytest.raises(ValidationError, match='OUTCOME_UNKNOWN'):
-        run('другие-даты-при-unknown')
+    repeated = run('другие-даты-при-unknown')
+    assert repeated['uploaded'] == 0
+    assert all(f['status'] == 'OUTCOME_UNKNOWN_QUARANTINED' for f in repeated['files'])
     with Journal(scope.journal_path(), [pdf.parent]) as journal:
         assert journal.checkpoints() == before
         assert journal.response_candidates(key) == evidence

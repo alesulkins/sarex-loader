@@ -40,6 +40,7 @@ jobs:
               'tests/test_api_client.py', 'tests/test_https_transport.py',
               'tests/test_customer_portable.py', 'tests/test_delivery_manifest.py',
               'tests/test_production_batch.py', 'tests/test_number_separator.py',
+              'tests/test_production_quarantine.py',
               'tests/test_folder_toggle.py', 'tests/test_preview_diagnostics.py'
             ]);
             const commit = await github.rest.repos.getCommit({...context.repo, ref: context.sha});
@@ -109,6 +110,9 @@ jobs:
       - name: Unsupported numbers are isolated per file (mock HTTPS)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python -m pytest -q tests/test_number_separator.py --junitxml=validation-results/numbers.xml
+      - name: Isolate incomplete pre-PDF operations without replay (mock HTTPS)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python -m pytest -q tests/test_production_quarantine.py --junitxml=validation-results/quarantine.xml
       - name: Offline upload and duplicate replay
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python tools/mock_demo.py validation-results/offline-demo
@@ -163,6 +167,10 @@ jobs:
               if (len(numbers.findall('.//testcase')) < 28 or numbers.findall('.//skipped')
                       or numbers.findall('.//failure') or numbers.findall('.//error')):
                   raise SystemExit('Number separator regression suite incomplete or failed')
+              quarantine = ET.parse(root / f'validation-{os_name}/quarantine.xml')
+              if (len(quarantine.findall('.//testcase')) < 34 or quarantine.findall('.//skipped')
+                      or quarantine.findall('.//failure') or quarantine.findall('.//error')):
+                  raise SystemExit('Unknown-operation isolation suite incomplete or failed')
           report = ET.parse(root / 'validation-windows-latest/windows.xml')
           if report.findall('.//skipped'):
               raise SystemExit('Windows tests must not be skipped')

@@ -25,8 +25,10 @@ from sarex_loader.pdf_scan import scan_pdfs
 from sarex_loader.preview_messages import explain_file
 from sarex_loader.production_scope import (
     ProductionScope,
+    isolated_bundle_intents,
     journal_path,
     operation_key,
+    quarantine_conflicts,
     stored_identity_keys,
 )
 from sarex_loader.profile_auth import use_settings
@@ -48,6 +50,9 @@ def confirm(plan, path, *, ask=input):
             f"перемещений в «не найдено»: {len(plan['moves'])}."
         )
         print("SHA-256 плана: " + plan["sha256"])
+        if plan.get('quarantined'):
+            print(f"Изолировано прежних неопределённых операций: {len(plan['quarantined'])}. "
+                  'Они не будут повторены; список — в плане.')
         return (
             ask(
                 "Разрешить этот план: загрузку PDF, запись URL в переданный Excel "
@@ -79,6 +84,7 @@ def prepare_operations(config, index, report, pdf, journal):
     contents = {f["filename"]: f for f in scan_pdfs(pdf)}
     hashes = Counter(f["sha256"] for f in contents.values() if f["sha256"])
     checkpoints = journal.checkpoints()
+    pending = isolated_bundle_intents(journal)
     existing_keys = stored_identity_keys({k: journal.operation(k) for k in checkpoints})
     operations, selected = {}, {}
     conflicting_keys = set()
@@ -90,6 +96,14 @@ def prepare_operations(config, index, report, pdf, journal):
         file["reasons"] = [r for r in file["reasons"] if r != "PDF_CONTENT_NOT_VERIFIED"]
         if hashes[content["sha256"]] > 1:
             _reason(file, "DUPLICATE_SHA256")
+        conflicts = quarantine_conflicts({**file, 'pdf_sha256': content['sha256']}, pending)
+        if conflicts:
+            _reason(file, 'OUTCOME_UNKNOWN_QUARANTINED')
+            file.update(status='OUTCOME_UNKNOWN_QUARANTINED',
+                        status_description=describe('OUTCOME_UNKNOWN_QUARANTINED'),
+                        ready_to_upload=False, ready_by_metadata=False,
+                        quarantined_operation_keys=conflicts)
+            continue
         if (
             file["category"] != "MATCHED"
             or len(file["excel_candidates"]) != 1
@@ -179,6 +193,7 @@ def run(config, index, report, pdf, excel, output, settings, *, no_move=False, a
         "receipts": [],
         "moves": [],
         "folders": [],
+        "quarantined": [],
     }
     backup = output.parent / (output.name + "-backups")
     backup.mkdir(mode=0o700)
@@ -186,8 +201,15 @@ def run(config, index, report, pdf, excel, output, settings, *, no_move=False, a
         folder_ledger = None
         if settings.allow_folder_creation or folder_journal_path().exists():
             folder_ledger = stack.enter_context(FolderLedger([excel.parent, pdf]))
-        # Also checks unknown operations unrelated to the currently selected files/root.
+        # Keep all historical evidence. Only narrowly proven pre-PDF unknowns may
+        # be isolated; every other unfinished operation still stops the whole run.
         journal.register_production({})
+        pending = isolated_bundle_intents(journal)
+        result['quarantined'] = [
+            {'operation_key': key, 'filename': item['filename'],
+             'registry_type': item['registry_type'], 'number': item['number'],
+             'folder_id': item['resolved_folder_id'], **journal.checkpoint(key)}
+            for key, item in pending.items()]
         operations, selected = prepare_operations(config, index, report, pdf, journal)
         folder_plans = (prepare_plans(config, index, report)
                         if settings.allow_folder_creation else [])
@@ -201,7 +223,7 @@ def run(config, index, report, pdf, excel, output, settings, *, no_move=False, a
                     plan['creation_blockers'].append(
                         'Нет PDF, прошедших все проверки для создания.')
         blocked_moves = {f["local_path"] for f in report["files"]
-                         if f["status"] == "UPLOAD_SKIPPED"}
+                         if f["status"] in {'UPLOAD_SKIPPED', 'OUTCOME_UNKNOWN_QUARANTINED'}}
         moves = ([] if no_move else [m for m in report.get("local_move_plan", [])
                                     if m["source"] not in blocked_moves])
         plan = {
@@ -209,6 +231,7 @@ def run(config, index, report, pdf, excel, output, settings, *, no_move=False, a
             "moves": moves,
             "excel": str(excel),
             "excel_sha256": hashlib.sha256(snapshot).hexdigest(),
+            "quarantined": result['quarantined'],
         }
         plan["sha256"] = fingerprint(plan)
         plan_dir = output.parent / (output.name + "-approved-plan")
@@ -224,6 +247,10 @@ def run(config, index, report, pdf, excel, output, settings, *, no_move=False, a
                     )
                     + "\n\nЛокальные перемещения:\n"
                     + "\n".join(f"- {m['source']} → {m['destination']}" for m in moves)
+                    + '\n\nИзолированные операции: не отправляются повторно, '
+                    'не перемещаются; требуется отдельная сверка.\n'
+                    + '\n'.join(f"- {q['filename']} — {q['state']}, {q['phase']}; "
+                                f"папка ID {q['folder_id']}" for q in result['quarantined'])
                 ).encode(),
             },
             protected,
@@ -260,6 +287,7 @@ def run(config, index, report, pdf, excel, output, settings, *, no_move=False, a
                 index.documents[config.tree.root_ids[0]].path_ids,
                 operations,
                 fingerprint(operations),
+                quarantined_keys=frozenset(pending),
             )
 
             def save(key, identifier):
@@ -335,6 +363,7 @@ def run(config, index, report, pdf, excel, output, settings, *, no_move=False, a
                     if key in sent['urls']:
                         file['remote_document_ids'] = [sent['urls'][key]]
                     if sent["errors"]:
+                        file['upload_errors'] = sent['errors']
                         _reason(file, "; ".join(describe(e["code"]) for e in sent["errors"]))
                         if key in sent['urls']:
                             file.update(
@@ -392,15 +421,27 @@ def run(config, index, report, pdf, excel, output, settings, *, no_move=False, a
     # Content/API/save failures occur after preview; do not publish its stale zero.
     report['counts']['problem_files'] = sum(
         f['category'] != 'MATCHED' or bool(f['date_conflict'])
-        or f['status'] in {'UPLOAD_SKIPPED', 'UPLOADED_URL_SAVE_FAILED'}
+        or f['status'] in {'UPLOAD_SKIPPED', 'UPLOADED_URL_SAVE_FAILED',
+                           'OUTCOME_UNKNOWN_QUARANTINED'}
         for f in report['files'])
     report['counts'].pop('ready_to_upload', None)
     report["counts"].update(
         uploaded=result["uploaded"],
         urls_written=result["urls_written"],
         already_confirmed=result["already_confirmed"],
+        quarantined_operations=len(result['quarantined']),
     )
     payloads = preview_payloads(report)
+    if result['quarantined']:
+        payloads['ТРЕБУЕТ_СВЕРКИ.md'] = (
+            '# Изолированные операции\n\n'
+            'Прежний исход CREATE_BUNDLE не установлен. PDF в этих операциях не '
+            'передавались; служебный объект на сервере мог создаться. Состояния и '
+            'идентификаторы в SQLite не сброшены. Повтор этих операций запрещён.\n\n'
+            + '\n'.join(f"- {q['filename']} — {q['state']}, {q['phase']}; "
+                        f"папка ID {q['folder_id']}" for q in result['quarantined'])
+            + '\n\nРазрешена только обработка независимых PDF по подтверждённому плану.\n'
+        ).encode()
     if result['folders']:
         payloads['ПАПКИ.md'] = ('# Создание месячных папок\n\n'
             + '\n'.join(f"- {p['full_path']} (parent_id={p['parent_id']}): {p['description']}"
