@@ -83,6 +83,38 @@ def run(output):
             raise RuntimeError('Clean release installation/CLI failed')
         python = extracted / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
         check_load_blocked(output, python, extracted, extracted / 'account.toml')
+        if platform in ('windows', 'macos'):
+            setup = execute_logged(
+                output, 'release-qt-install',
+                [str(python), '-c', 'from pathlib import Path; import start; '
+                 'start.prepare(Path.cwd(), desktop=True)'], cwd=extracted, timeout=300)
+            if setup.returncode:
+                raise RuntimeError('Failed to install desktop dependencies from ZIP')
+            smoke = execute_logged(output, 'release-qt', [str(python), '-I', '-B', '-c', """
+import sys
+def offline(event, args):
+    if event.startswith(('socket.', 'urllib.')):
+        raise RuntimeError('No network during desktop smoke test')
+sys.addaudithook(offline)
+from sarex_loader.desktop import QApplication, Window, apply_style
+app = QApplication([])
+apply_style(app)
+window = Window()
+window.show()
+app.processEvents()
+if window.mode != 'preview' or window.configured or window.worker is not None:
+    raise RuntimeError('Unsafe initial state')
+if not window.close_button.isVisible() or not window.close_button.isEnabled():
+    raise RuntimeError('Close button unavailable in installed GUI')
+window.close_button.click()
+if window.isVisible():
+    raise RuntimeError('Cannot close installed GUI')
+"""], cwd=extracted, env=os.environ | {
+                'QT_QPA_PLATFORM': 'offscreen',
+                'SAREX_ACCOUNT_FILE': str(extracted / 'account.toml')}, timeout=60)
+            if smoke.returncode:
+                raise RuntimeError('Desktop launch failed, see release-qt-stderr.txt')
+            result['desktop_from_archive'] = True
         if os.name == 'nt':
             # Repeated launch must reuse the installed local Python, not the global launcher.
             marker = extracted / '.venv' / '.sarex-installed'

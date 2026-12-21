@@ -13,16 +13,19 @@ from sarex_loader.config import checked_path, local_path, within_root
 from sarex_loader.file_safety import directory_fd
 from sarex_loader.folder_resolver import safe_component
 from sarex_loader.pdf_scan import CLOUD_PLACEHOLDER_FLAG, MAX_PDF_BYTES, identity
+from sarex_loader.safety import ValidationError
 
 CHUNK_SIZE = 65536
 
 
 class MultipartPDF:
-    def __init__(self, input_root: Path, path: Path, *, expected_sha256: str | None = None):
+    def __init__(self, input_root: Path, path: Path, *, expected_sha256: str | None = None,
+                 keep_open: bool = False):
         self._stack = ExitStack()
         self._started = False
         self._closed = False
         self.complete = False
+        self._keep_open = keep_open
         failed = False
         try:
             root = checked_path(local_path(input_root), directory=True)
@@ -92,12 +95,24 @@ class MultipartPDF:
                 or identity(child_stat(self._parent, self.path.name)) != self._identity):
             raise ApiError(ApiErrorCode.INVALID_SOURCE)
 
+    def verify_source(self) -> None:
+        try:
+            self._check_identity()
+            if os.name != 'nt':
+                from sarex_loader.file_safety import child_stat
+
+                with directory_fd(self.path.parent) as current:
+                    if identity(child_stat(current, self.path.name)) != self._identity:
+                        raise ApiError(ApiErrorCode.INVALID_SOURCE)
+        except (OSError, ValidationError):
+            raise ApiError(ApiErrorCode.INVALID_SOURCE) from None
+
     def iter_chunks(self) -> Iterator[bytes]:
         if self._started or self._closed:
             raise ApiError(ApiErrorCode.OUTCOME_UNKNOWN, outcome_unknown=True)
         self._started = True
         try:
-            self._check_identity()
+            self.verify_source()
             yield self._prefix
             digest, size = hashlib.sha256(), 0
             while chunk := self._stream.read(CHUNK_SIZE):
@@ -106,17 +121,24 @@ class MultipartPDF:
                     raise ApiError(ApiErrorCode.INVALID_SOURCE)
                 digest.update(chunk)
                 yield chunk
-            self._check_identity()
+            self.verify_source()
             if size != self._identity[2] or digest.hexdigest() != self.sha256:
                 raise ApiError(ApiErrorCode.INVALID_SOURCE)
             yield self._suffix
             self.complete = True
         finally:
-            self.close()
+            if not self._keep_open:
+                self.close()
 
     def close(self) -> None:
         self._closed = True
         self._stack.close()
+
+    def finish_stream(self) -> None:
+        # Also invalidate a stream rejected before the first byte was sent.
+        self._started = True
+        if not self._keep_open:
+            self.close()
 
     def __enter__(self) -> 'MultipartPDF':
         return self

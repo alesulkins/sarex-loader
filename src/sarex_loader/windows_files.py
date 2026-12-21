@@ -140,7 +140,7 @@ def scan_metadata(root, max_entries, max_pdf_bytes):
             raise ValidationError('Каталог PDF изменился во время обхода.')
 
 
-def write_bundle(output, payloads):
+def write_bundle(output, payloads, *, after_write=None):
     with locked_directory(output.parent):
         os.mkdir(output, mode=0o700)  # exclusive; COMPLETE remains the last file
         with locked_directory(output):
@@ -152,3 +152,5 @@ def write_bundle(output, payloads):
                     stream.write(data)
                     stream.flush()
                     os.fsync(stream.fileno())
+                if after_write is not None:
+                    after_write(output / name, data)

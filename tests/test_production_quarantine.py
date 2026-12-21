@@ -23,7 +23,8 @@ from tests.test_production_upload import sample as sample
 def unresolved(sample, https_mock):
     https_mock.responses = sequence(sample)[:3] + [wire(status=500)]
     result = sample[0]('initial-unknown')
-    assert result['stopped'] and post_count(https_mock) == 1
+    assert not result['stopped'] and result['new_unknown_operations']
+    assert post_count(https_mock) == 1
     with Journal(scope.journal_path(), [sample[-1].parent]) as journal:
         key, = journal.checkpoints()
         evidence = (journal.operation(key), journal.checkpoint(key),
@@ -121,9 +122,10 @@ def test_unknown_only_repeat_leaves_database_bytes_unchanged(sample, https_mock)
     ('CREATE_BUNDLE', True), ('UPLOAD_SINGLE', False), ('UPLOAD_FINISH', False),
     ('CREATE_DOCUMENT', False),
 ])
-def test_later_or_identified_unknown_still_blocks_entire_run(sample, https_mock, phase, candidate):
+def test_later_or_identified_unknown_isolated_on_new_reviewed_plan(sample, https_mock,
+                                                            phase, candidate):
     _, preview, tree, _, _, _, pdf = sample
-    batch(sample, 2)
+    documents = batch(sample, 2)
     report = preview('prepare')
     with Journal(scope.journal_path(), [pdf.parent]) as journal:
         operations, _ = flow.prepare_operations(sample_config(sample), tree, report, pdf, journal)
@@ -138,12 +140,16 @@ def test_later_or_identified_unknown_still_blocks_entire_run(sample, https_mock,
                 break
             journal.confirm_request(key, **({'bundle_id':'synthetic-bundle'}
                                            if step=='CREATE_BUNDLE' else {}))
-        before = journal.checkpoints()
-    with pytest.raises(ValidationError, match='OUTCOME_UNKNOWN'):
-        sample[0]('still-blocked')
-    assert post_count(https_mock) == 0
+        before = journal.checkpoint(key), journal.response_candidates(key), journal.operation(key)
+    https_mock.responses = responses(sample, documents[1])
+    result = sample[0]('resume-independent')
+    assert result['uploaded'] == result['urls_written'] == 1
+    assert len(result['quarantined']) == 1
+    assert post_count(https_mock) == 4
+    assert not https_mock.responses
     with Journal(scope.journal_path(), [pdf.parent]) as journal:
-        assert journal.checkpoints() == before
+        assert (journal.checkpoint(key), journal.response_candidates(key),
+                journal.operation(key)) == before
 
 
 def sample_config(sample):
@@ -152,6 +158,56 @@ def sample_config(sample):
     from types import SimpleNamespace
     root = sample[2].observation['root_ids'][0]
     return SimpleNamespace(tree=SimpleNamespace(root_ids=(root,)))
+
+
+@pytest.mark.parametrize('last_confirmed', ['CREATE_BUNDLE', 'UPLOAD_SINGLE', 'UPLOAD_FINISH'])
+def test_restart_after_confirmed_intermediate_phase_isolates_only_that_pdf(
+        sample, https_mock, last_confirmed):
+    run, preview, tree, _, _, excel, pdf = sample
+    documents = batch(sample, 2)
+    with Journal(scope.journal_path(), [pdf.parent]) as journal:
+        operations, _ = flow.prepare_operations(sample_config(sample), tree,
+                                                preview('prepare-partial'), pdf, journal)
+        journal.register_production(operations)
+        key = next(iter(operations))
+        for phase in ['CREATE_BUNDLE', 'UPLOAD_SINGLE', 'UPLOAD_FINISH']:
+            journal.begin_request(key, phase)
+            journal.confirm_request(key, **({'bundle_id': 'synthetic-interrupted'}
+                                            if phase == 'CREATE_BUNDLE' else {}))
+            if phase == last_confirmed:
+                break
+        checkpoint = journal.checkpoint(key)
+    https_mock.responses = responses(sample, documents[1])
+    result = run('resume-partial')
+    assert result['uploaded'] == result['urls_written'] == 1
+    assert urls(excel)[0] is None
+    assert post_count(https_mock) == 4
+    with Journal(scope.journal_path(), [pdf.parent]) as journal:
+        assert journal.checkpoint(key) == checkpoint
+    assert not https_mock.responses
+
+
+def test_new_bundle_cannot_reuse_an_old_unknown_response_candidate(sample, https_mock):
+    run, preview, tree, _, _, _, pdf = sample
+    documents = batch(sample, 2)
+    with Journal(scope.journal_path(), [pdf.parent]) as journal:
+        operations, _ = flow.prepare_operations(sample_config(sample), tree,
+                                                preview('prepare-candidate'), pdf, journal)
+        journal.register_production(operations)
+        key = next(iter(operations))
+        journal.begin_request(key, 'CREATE_BUNDLE')
+        journal.record_response_candidates(key, 'CREATE_BUNDLE', {'id': 'reserved-candidate'})
+        journal.unknown_request(key)
+        evidence = journal.response_candidates(key)
+    https_mock.responses = responses(sample, documents[1])[:3] + [
+        wire({'id': 'reserved-candidate', 'document_id': None, 'upload_status': 'created'})]
+    result = run('candidate-reused')
+    assert result['new_unknown_operations'] and not result['uploaded']
+    assert post_count(https_mock) == 1
+    with Journal(scope.journal_path(), [pdf.parent]) as journal:
+        assert journal.checkpoint(key)['state'] == 'OUTCOME_UNKNOWN'
+        assert journal.response_candidates(key) == evidence
+    assert not https_mock.responses
 
 
 def test_transport_requires_reviewed_quarantine_and_rejects_own_unknown(sample, https_mock):
@@ -212,3 +268,75 @@ def test_fresh_error_log_has_safe_code_stage_and_http_status(sample, https_mock,
     assert 'CREATE_BUNDLE' in text and 'HTTP 500' in text and 'SERVER_ERROR' in text
     assert result['files'][0]['filename'] in text
     assert 'SYNTHETIC-TOKEN' not in text and 'Authorization:' not in text
+
+
+@pytest.mark.parametrize('posts_before_error,state', [
+    (1, 'BUNDLE_CREATED'), (2, 'FILE_SENT'), (3, 'FINISHED')])
+def test_one_pdf_fails_between_confirmed_phases_and_cannot_replay(
+        sample, https_mock, monkeypatch, posts_before_error, state):
+    from sarex_loader.api_models import ApiError, ApiErrorCode
+    from sarex_loader.multipart import MultipartPDF
+
+    run, _, tree, _, _, excel, pdf = sample
+    docs = batch(sample, 2)
+    original_verify = MultipartPDF.verify_source
+    confirmed = Journal.confirm_request
+    checkpoint = None
+
+    def track(journal, key, **kwargs):
+        nonlocal checkpoint
+        confirmed(journal, key, **kwargs)
+        if journal.checkpoint(key)['state'] == state and checkpoint is None:
+            checkpoint = (key, journal.checkpoint(key), journal.response_candidates(key))
+
+    def fail_one_source(body):
+        if checkpoint and body.filename == docs[0]['name']:
+            raise ApiError(ApiErrorCode.INVALID_SOURCE)
+        original_verify(body)
+
+    monkeypatch.setattr(Journal, 'confirm_request', track)
+    monkeypatch.setattr(MultipartPDF, 'verify_source', fail_one_source)
+    https_mock.responses = (responses(sample, docs[0])[:3 + posts_before_error]
+                            + responses(sample, docs[1]))
+    result = run('между-этапами')
+    assert result['run_status'] == 'COMPLETED_WITH_ERRORS' and not result['stopped']
+    assert result['uploaded'] == result['urls_written'] == 1
+    assert result['pdf_totals']['failed'] == 1 and result['pdf_totals']['unknown'] == 0
+    assert urls(excel) == [None, f"https://lk.sarex.io/documentations/{docs[1]['id']}"]
+    assert result['errors'][0]['stage'] == 'CHECK_PDF'
+    assert result['errors'][0]['http_status'] is None
+    assert result['files'][0]['status'] == 'UPLOAD_INCOMPLETE'
+    assert not result['new_unknown_operations']
+    partial, = result['new_partial_operations']
+    assert partial['state'] == state
+    assert state in (Path(result['output_directory']) / 'ТРЕБУЕТ_СВЕРКИ.md').read_text('utf-8')
+    assert post_count(https_mock) == posts_before_error + 4
+    monkeypatch.setattr(MultipartPDF, 'verify_source', original_verify)
+    add_remote(tree, docs[1:])
+    repeat = run('повтор-после-прерывания')
+    assert repeat['uploaded'] == 0 and not https_mock.responses
+    assert len(repeat['quarantined']) == 1 and post_count(https_mock) == posts_before_error + 4
+    with Journal(scope.journal_path(), [pdf.parent]) as journal:
+        key = checkpoint[0]
+        assert (key, journal.checkpoint(key), journal.response_candidates(key)) == checkpoint
+
+
+def test_excel_lock_after_bundle_stops_entire_batch(sample, https_mock, monkeypatch):
+    run, _, _, _, _, excel, _ = sample
+    docs = batch(sample, 2)
+    confirmed = Journal.confirm_request
+
+    def lock_excel(journal, key, **kwargs):
+        confirmed(journal, key, **kwargs)
+        excel.with_name('~$' + excel.name).touch()
+
+    monkeypatch.setattr(Journal, 'confirm_request', lock_excel)
+    https_mock.responses = responses(sample, docs[0])[:4]
+    result = run('блокировка-общего-excel')
+    assert result['stopped'] and result['run_status'] == 'INTERRUPTED'
+    assert result['errors'][0]['stage'] == 'CHECK_EXCEL'
+    assert result['errors'][0]['http_status'] is None
+    assert result['new_partial_operations'][0]['state'] == 'BUNDLE_CREATED'
+    assert post_count(https_mock) == 1 and not https_mock.responses
+    assert result['files'][1]['status'] == 'NOT_PROCESSED'
+    assert urls(excel) == [None, None]

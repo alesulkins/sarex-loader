@@ -3,6 +3,7 @@
 import json
 from datetime import datetime
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from openpyxl import load_workbook
@@ -42,7 +43,7 @@ def matching(numbers, filenames, *, kind='sk', separator='-', other_numbers=(), 
 
 
 @pytest.mark.parametrize('kind', ['sk', 'vk'])
-@pytest.mark.parametrize('suffix', ['12-34', ' 12-34', '12- 34', '12-   34'])
+@pytest.mark.parametrize('suffix', ['12- 34', '12-   34'])
 def test_compound_number_is_skipped_not_truncated_or_moved(kind, suffix):
     bad = '2026-10-05-Синтетика-' + suffix + '.pdf'
     good = '2026-10-05-Синтетика-34.pdf'
@@ -55,6 +56,29 @@ def test_compound_number_is_skipped_not_truncated_or_moved(kind, suffix):
     assert matched['category'] == 'MATCHED' and matched['number'] == '34'
     assert missing['category'] == 'NOT_FOUND'
     assert [m['filename'] for m in move_plan(report['files'])] == [absent]
+
+
+@pytest.mark.parametrize('kind', ['sk', 'vk'])
+@pytest.mark.parametrize('number', ['12-34', '0012-А', '12-2Б', '12-34-5'])
+def test_registered_compound_uses_full_exact_number(kind, number):
+    short = number.rsplit('-', 1)[-1]
+    filenames = [f'2026-10-05-Синтетика-{n}.pdf' for n in (number, short)]
+    report = matching([number, short], filenames, kind=kind)
+    assert [f['number'] for f in report['files']] == [number, short]
+    assert all(f['category'] == 'MATCHED' for f in report['files'])
+    assert not report['duplicate_groups']
+
+
+def test_nested_registered_compounds_are_ambiguous():
+    result = matching(['12-34-56', '34-56', '56'], ['scan-12-34-56.pdf'])
+    assert result['files'][0]['category'] == 'INVALID_FILENAME'
+    assert 'NUMBER_SEPARATOR_CONFLICT' in result['files'][0]['reasons']
+
+
+def test_leading_space_before_compound_keeps_exact_number():
+    result = matching(['12-34', '34'], ['scan- 12-34.pdf'])
+    assert result['files'][0]['number'] == '12-34'
+    assert result['files'][0]['category'] == 'MATCHED'
 
 
 @pytest.mark.parametrize('number', ['12.34', '12_34', '12–34', '0012'])
@@ -70,9 +94,11 @@ def test_slash_is_never_guessed_as_underscore_or_dot():
     assert move_plan(report['files']) == []
 
 
-def test_other_registry_does_not_block_current_profile():
-    report = matching(['34'], ['scan-12-34.pdf'], other_numbers=['12-34'])
-    assert report['files'][0]['category'] == 'MATCHED'
+def test_other_registry_cannot_authorize_truncated_unknown_compound():
+    for other in ((), ('12-34',)):
+        report = matching(['34'], ['scan-12-34.pdf'], other_numbers=other)
+        assert report['files'][0]['category'] == 'INVALID_FILENAME'
+        assert report['files'][0]['number'] is None
 
 
 @pytest.mark.parametrize('separator,number,name', [
@@ -113,11 +139,12 @@ def append_rows(excel, numbers):
         book.close()
 
 
-def test_real_upload_entry_point_skips_compound_continues_batch_and_replays(sample, https_mock):
+def test_real_upload_entry_point_skips_unclear_compound_continues_batch_and_replays(
+        sample, https_mock):
     run, preview, tree, _, _, excel, pdf = sample
     documents = batch(sample, 2)
     append_rows(excel, ['12-34', '34', '7/1'])
-    bad = pdf / '2026-10-05-Синтетика-12-34.pdf'
+    bad = pdf / '2026-10-05-Синтетика-12- 34.pdf'
     data = (pdf / documents[0]['name']).read_bytes().replace(b'%%EOF', b'% Rejected\n%%EOF')
     bad.write_bytes(data)
     before = {p.name: p.read_bytes() for p in pdf.iterdir()}
@@ -142,6 +169,31 @@ def test_real_upload_entry_point_skips_compound_continues_batch_and_replays(samp
     assert not https_mock.responses
 
 
+def test_real_upload_compound_and_short_number_are_independent(sample, https_mock):
+    run, preview, tree, document, _, excel, pdf = sample
+    append_rows(excel, ['12-34', '34'])
+    documents = [document]
+    for i, number in enumerate(['12-34', '34'], 1):
+        name = f'2026-10-05-Синтетика-{number}.pdf'
+        identifier = document['id'] + i
+        data = (pdf / document['name']).read_bytes().replace(
+            b'%%EOF', f'% Synthetic {i}\n%%EOF'.encode())
+        (pdf / name).write_bytes(data)
+        documents.append({**document, 'id': identifier, 'name': name,
+                          'path': document['path'].rsplit('.', 1)[0] + f'.{identifier}'})
+    assert preview('составные')['counts']['ready_by_metadata'] == 3
+    https_mock.responses = [r for d in sorted(documents, key=lambda d: d['name'])
+                            for r in responses(sample, d)]
+    result = run('загрузка-составных')
+    assert result['uploaded'] == result['urls_written'] == 3
+    assert post_count(https_mock) == 12
+    assert urls(excel) == [f"https://lk.sarex.io/documentations/{d['id']}" for d in documents]
+    add_remote(tree, documents)
+    repeated = run('повтор-составных')
+    assert repeated['uploaded'] == 0 and post_count(https_mock) == 12
+    assert not https_mock.responses
+
+
 def test_fill_continues_and_never_uses_compound_document_for_short_number(sample, tmp_path):
     _, preview, tree, document, _, excel, _ = sample
     append_rows(excel, ['12-34', '34'])
@@ -150,22 +202,20 @@ def test_fill_continues_and_never_uses_compound_document_for_short_number(sample
     add_remote(tree, [document, compound])
     report = run_recovery(preview.config, read_tree=True, tree_index=tree,
                           require_complete_children=True)
-    assert report['summary']['MATCHED'] == 1
-    assert report['summary']['NUMBER_SEPARATOR_CONFLICT'] == 2
-    assert {r['reason'] for r in report['row_issues']} == {'NUMBER_SEPARATOR_CONFLICT'}
+    assert report['summary']['MATCHED'] == 2
+    assert report['summary']['NUMBER_SEPARATOR_CONFLICT'] == 0
+    assert report['summary']['NOT_FOUND_IN_EXPORT'] == 1
     backup = tmp_path / 'резервные копии'
     backup.mkdir()
     applied = run_recovery(preview.config, read_tree=True, tree_index=tree,
                            require_complete_children=True, write_original=True,
                            backup_dir=backup, output_dir=tmp_path / 'fill-результат',
                            expected_plan_sha256=report['plan_sha256'])
-    assert applied['urls_written'] == 1
-    assert urls(excel) == [f"https://lk.sarex.io/documentations/{document['id']}", None, None]
-    issues = (tmp_path / 'fill-результат' / 'recovery_issues.csv').read_text('utf-8-sig')
-    assert describe('NUMBER_SEPARATOR_CONFLICT') in issues
+    assert applied['urls_written'] == 2
+    assert urls(excel) == [f"https://lk.sarex.io/documentations/{document['id']}",
+                          f"https://lk.sarex.io/documentations/{compound['id']}", None]
     repeated = run_recovery(preview.config, read_tree=True, tree_index=tree)
-    assert repeated['summary']['EXISTING_URL'] == 1 and not repeated['candidates']
-    assert 'NUMBER_SEPARATOR_CONFLICT' in json.dumps(repeated)
+    assert repeated['summary']['EXISTING_URL'] == 2 and not repeated['candidates']
 
 
 def test_legacy_gateway_candidates_never_accept_truncated_number(sample):
@@ -178,14 +228,15 @@ def test_legacy_gateway_candidates_never_accept_truncated_number(sample):
     index = GatewaySearchIndex(parsed, kind, preview.config.tree.root_ids[0], '-', {},
                                registry_numbers=['123', '12-34', '34'])
     assert not index.document_groups[index.lookup(kind, 503, '123')]['ambiguous']
-    assert index.document_groups[index.lookup(kind, 503, '34')]['ambiguous']
-    assert index.issues == [{'document_id': 9000002, 'code': 'NUMBER_SEPARATOR_CONFLICT'}]
+    assert index.lookup(kind, 503, '34') is None
+    assert index.document_groups[index.lookup(kind, 503, '12-34')]['document_ids'] == [9000002]
+    assert not index.issues
 
 
 def test_customer_reports_expose_separate_status_count_and_reason(sample, tmp_path):
     _, preview, tree, document, _, excel, pdf = sample
     append_rows(excel, ['12-34'])
-    bad = pdf / '2026-10-05-Синтетика-12-34.pdf'
+    bad = pdf / '2026-10-05-Синтетика-12- 34.pdf'
     bad.write_bytes((pdf / document['name']).read_bytes())
 
     def worker(command, profile, excel, root_url, results, settings, **kwargs):
@@ -205,6 +256,9 @@ def test_customer_reports_expose_separate_status_count_and_reason(sample, tmp_pa
                                   pdf=pdf)
     root = Path(report['output_directory'])
     assert 'Нестандартный номер инспекции: 1' in (root / 'ИТОГИ.md').read_text()
-    assert describe('NUMBER_SEPARATOR_CONFLICT') in (root / 'PDF_UPLOAD_PREVIEW.md').read_text()
     assert 'NUMBER_SEPARATOR_CONFLICT' in (root / 'pdf_upload_preview.csv').read_text('utf-8-sig')
-    assert 'Файл пропущен и остаётся на месте.' in (root / 'журнал.txt').read_text()
+    with ZipFile(root / 'технические-данные.zip') as archive:
+        markdown = archive.read('preview/PDF_UPLOAD_PREVIEW.md').decode('utf-8')
+        log = archive.read('журнал.txt').decode('utf-8')
+    assert describe('NUMBER_SEPARATOR_CONFLICT') in markdown
+    assert 'Файл пропущен и остаётся на месте.' in log

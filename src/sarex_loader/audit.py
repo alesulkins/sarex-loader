@@ -1,7 +1,6 @@
 """Read-only inspection registry validation. No matching of PDFs or remote documents."""
 
 import hashlib
-import json
 import math
 import re
 import unicodedata
@@ -15,15 +14,51 @@ from xml.etree.ElementTree import ParseError
 from openpyxl.utils.cell import get_column_letter
 
 from sarex_loader.config import RunConfig
-from sarex_loader.excel_io import WorkbookRejected, open_readonly, preflight
+from sarex_loader.excel_io import PREVIEW_FILE_BYTES, WorkbookRejected, open_readonly, preflight
 from sarex_loader.file_safety import read_snapshot
 from sarex_loader.safety import ValidationError
 
 HEADERS = ("ID", "Дата", "П_Офис", "Подрядчик", "Номер", "URL")
+SHAREPOINT_HEADERS = {
+    "sk": ("ID", "Date", "ProjectOffice", "Contractor", "Insp_Num", "URL"),
+    "vk": ("ID", "Date", "ProjectOffice", "Contractor", "ID_num", "Sod_url"),
+}
+SHEET_PROFILES = {
+    "Реестр СК": "sk", "Реестр ВК": "vk", "Инспекции СК": "sk", "Инспекции ВК": "vk",
+}
+
+
+def preview_headers(headers, profile, sheet):
+    sharepoint = SHAREPOINT_HEADERS.get(profile, HEADERS)
+    if all(h in headers for h in HEADERS):
+        if sharepoint != HEADERS and all(h in headers for h in sharepoint):
+            raise WorkbookRejected("AMBIGUOUS_REGISTRY_SCHEMA")
+        return HEADERS
+    if sheet.startswith("Реестр ") or any(h in headers for h in sharepoint[1:5]):
+        return sharepoint
+    return HEADERS
 
 
 def blank(value):
     return value is None or isinstance(value, str) and not value.strip()
+
+
+def inspection_number(cell):
+    """Use one exact key for matching, duplicate checks and final URL verification."""
+    value = cell.value
+    if cell.data_type in {'f', 'e'}:
+        return None
+    if isinstance(value, str):
+        return value
+    # Excel keeps at most 15 significant decimal digits. Never round a scan ID.
+    if (cell.data_type != 'n' or type(value) not in (int, float)
+            or not 0 <= value < 10**15 or int(value) != value):
+        return None
+    mask = cell.number_format or ''
+    digits = str(int(value))
+    if re.fullmatch('0{1,32}', mask):
+        return digits.zfill(len(mask))
+    return digits
 
 
 def suspicious_text(value):
@@ -88,11 +123,12 @@ def group_duplicates(records, key_function):
     return [group for group in groups.values() if len(group) > 1]
 
 
-def audit_registry(config: RunConfig) -> dict:
+def audit_registry(config: RunConfig, *, preview_sheet=None) -> dict:
     # Third-party parsing warnings can contain cell values. Keep only a diagnostic count.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        report = _audit_registry(config)
+        report = (_audit_registry(config) if preview_sheet is None
+                  else _audit_registry(config, preview_sheet=preview_sheet))
     if caught:
         report["issues"].append({
             "code": "PARSER_WARNING", "severity": "warning", "file": report["file"],
@@ -104,7 +140,23 @@ def audit_registry(config: RunConfig) -> dict:
     return report
 
 
-def _audit_registry(config: RunConfig) -> dict:
+def audit_preview_registry(config, sheet):
+    report = audit_registry(config, preview_sheet=sheet)
+    if report["status"] == "REJECTED":
+        code = next(i["code"] for i in reversed(report["issues"]) if i["severity"] == "error")
+        raise ValidationError(f"Не удалось прочитать лист Excel «{sheet}» ({code}).")
+    meta, = report["sheets"]
+    if not meta["schema_valid"]:
+        problems = []
+        if meta["missing_columns"]:
+            problems.append("нет столбцов " + ", ".join(meta["missing_columns"]))
+        if meta["duplicate_headers"]:
+            problems.append("повторяются заголовки " + ", ".join(meta["duplicate_headers"]))
+        raise ValidationError(f"Лист Excel «{sheet}»: " + ". ".join(problems) + ".")
+    return report
+
+
+def _audit_registry(config: RunConfig, *, preview_sheet=None) -> dict:
     source = str(config.excel)
     report = {
         "file": source, "registry_type": config.inspection_type, "sha256": None,
@@ -125,31 +177,47 @@ def _audit_registry(config: RunConfig) -> dict:
 
     workbook = None
     try:
-        data = read_snapshot(config.excel, config.max_file_bytes)
+        preview = preview_sheet is not None
+        limit = PREVIEW_FILE_BYTES if preview else config.max_file_bytes
+        data = read_snapshot(config.excel, limit)
         report["sha256"] = hashlib.sha256(data).hexdigest()
-        metadata = preflight(data)
+        metadata = preflight(data, sharepoint_preview=preview)
         workbook = open_readonly(data)
         report["epoch"] = workbook.epoch.isoformat()
+        if preview and sum(m["name"] == preview_sheet for m in metadata) != 1:
+            raise WorkbookRejected("PREVIEW_SHEET_NOT_FOUND")
         total_rows = blank_rows = formulas = errors = 0
-        for meta, sheet in zip(metadata, workbook.worksheets, strict=True):
+        for sheet_index, (meta, sheet) in enumerate(
+                zip(metadata, workbook.worksheets, strict=True), 1):
             if meta["name"] != sheet.title:
                 raise WorkbookRejected("SHEET_MAPPING_MISMATCH")
+            if preview and sheet.title != preview_sheet:
+                continue
+            expected = (SHEET_PROFILES if preview else {
+                "Инспекции СК": "sk", "Инспекции ВК": "vk",
+            }).get(sheet.title)
+            if preview and expected and expected != config.inspection_type:
+                raise WorkbookRejected("REGISTRY_TYPE_MISMATCH")
             sheet.reset_dimensions()
             iterator = sheet.iter_rows(max_row=meta["max_row"], max_col=meta["max_column"])
             header_cells = next(iterator)
             headers = [c.value if c.data_type not in {"f", "e"} else "[FORMULA_OR_ERROR]"
                        for c in header_cells]
+            source_headers = (preview_headers(headers, config.inspection_type, sheet.title)
+                              if preview else HEADERS)
             for cell in header_cells:
-                if cell.data_type in {"f", "e"}:
+                if not preview and cell.data_type in {"f", "e"}:
                     formulas += cell.data_type == "f"
                     errors += cell.data_type == "e"
                     issue("FORMULA" if cell.data_type == "f" else "EXCEL_ERROR",
                           sheet=sheet.title, row=1, column=cell.coordinate)
             duplicates = [h for h, n in Counter(h for h in headers
                                                if isinstance(h, str) and not blank(h)).items()
-                          if n > 1]
-            missing = [h for h in HEADERS if h not in headers]
-            columns = {h: headers.index(h) for h in HEADERS if h in headers and h not in duplicates}
+                          if n > 1 and (not preview or h in source_headers)]
+            missing = [h for h in source_headers if h not in headers]
+            columns = {semantic: headers.index(source) for semantic, source in
+                       zip(HEADERS, source_headers, strict=True)
+                       if source in headers and source not in duplicates}
             schema_valid = not missing and not duplicates
             info = {k: v for k, v in meta.items() if k != "hyperlinks"}
             info.update({
@@ -158,10 +226,15 @@ def _audit_registry(config: RunConfig) -> dict:
                 "rows": 0, "blank_rows": 0, "hyperlinks": len(meta["hyperlinks"]),
                 "formats": {h: Counter() for h in HEADERS},
             })
+            if preview:
+                info["sheet_index"] = sheet_index
+                info["field_columns"] = {source: get_column_letter(headers.index(source) + 1)
+                                         for source in source_headers
+                                         if source not in missing and source not in duplicates}
             report["sheets"].append(info)
             if not schema_valid:
                 issue("INVALID_HEADERS", sheet=sheet.title, row=1)
-            if any(h not in HEADERS and not blank(h) for h in headers):
+            if any(h not in source_headers and not blank(h) for h in headers):
                 issue("EXTRA_COLUMNS", sheet=sheet.title, row=1, severity="warning")
             if meta["state"] != "visible":
                 issue("HIDDEN_SHEET", sheet=sheet.title, severity="warning")
@@ -172,18 +245,20 @@ def _audit_registry(config: RunConfig) -> dict:
                       locations=[{"sheet": sheet.title, "row": r} for r in meta["hidden_rows"]])
             if any(c.get("hidden") == "1" for c in meta["columns"]):
                 issue("HIDDEN_COLUMNS", sheet=sheet.title, severity="warning")
-            expected = {"Инспекции СК": "sk", "Инспекции ВК": "vk"}.get(sheet.title)
             if expected and expected != config.inspection_type:
                 issue("REGISTRY_TYPE_MISMATCH", sheet=sheet.title)
+            if preview and not schema_valid:
+                continue
             for row_number, cells in enumerate(iterator, 2):
-                if all(c.value is None or c.value == "" for c in cells):
+                used_cells = [cells[index] for index in columns.values()] if preview else cells
+                if all(c.value is None or c.value == "" for c in used_cells):
                     blank_rows += 1
                     info["blank_rows"] += 1
                     issue("BLANK_ROW", sheet=sheet.title, row=row_number, severity="warning")
                     continue
                 total_rows += 1
                 info["rows"] += 1
-                for cell in cells:
+                for cell in used_cells:
                     if cell.data_type in {"f", "e"}:
                         formulas += cell.data_type == "f"
                         errors += cell.data_type == "e"
@@ -197,7 +272,7 @@ def _audit_registry(config: RunConfig) -> dict:
                 record = {
                     "sheet": sheet.title, "row": row_number,
                     "registry_type": config.inspection_type, "id_key": None,
-                    "number": json_value(values["Номер"]), "month": None, "date": None,
+                    "number": inspection_number(fields["Номер"]), "month": None, "date": None,
                     "number_is_text": isinstance(values["Номер"], str),
                     "office": json_value(values["П_Офис"]),
                     "contractor": json_value(values["Подрядчик"]),
@@ -229,8 +304,8 @@ def _audit_registry(config: RunConfig) -> dict:
                 elif not blank(identifier):
                     flag("INVALID_ID", "ID")
                 number = values["Номер"]
-                if not blank(number) and not isinstance(number, str):
-                    flag("NUMBER_NOT_TEXT", "Номер")
+                if not blank(number) and record["number"] is None:
+                    flag("INVALID_INSPECTION_NUMBER", "Номер")
                 for h in ("П_Офис", "Подрядчик"):
                     if not blank(values[h]) and not isinstance(values[h], str):
                         flag("INVALID_TEXT_TYPE", h)
@@ -254,6 +329,11 @@ def _audit_registry(config: RunConfig) -> dict:
                 if fields["URL"].data_type in {"f", "e"}:
                     category = "FORMULA_OR_ERROR"
                 record["url_class"] = category
+                if preview and category == "DOCUMENT":
+                    # Preserve only a syntactically valid numeric ID, never a URL or query.
+                    doc_id = urlsplit(value_url).path.rstrip("/").rsplit("/", 1)[-1]
+                    if len(doc_id) <= 19 and int(doc_id) < 2**63:
+                        record["url_document_id"] = int(doc_id)
                 record["url_hash"] = (
                     hashlib.sha256(value_url.encode()).hexdigest()
                     if isinstance(value_url, str) and not blank(value_url) else None
@@ -270,12 +350,10 @@ def _audit_registry(config: RunConfig) -> dict:
         records = report["records"]
 
         def raw_number_key(r):
-            return None if blank(r["number"]) else json.dumps(
-                [r["cell_types"]["Номер"], json_value(r["number"])], ensure_ascii=False
-            )
+            return None if blank(r["number"]) else r["number"]
 
         def folder_key(r, exact=False):
-            if (not r["number_is_text"] or blank(r["number"])
+            if (blank(r["number"])
                     or not all(isinstance(r[k], str) and not blank(r[k])
                                for k in ("office", "contractor")) or not r["month"]):
                 return None
@@ -290,7 +368,7 @@ def _audit_registry(config: RunConfig) -> dict:
         }
         normalized = group_duplicates(records, lambda r: (
             " ".join(unicodedata.normalize("NFKC", r["number"]).split()).casefold()
-            if r["number_is_text"] and not blank(r["number"]) else None
+            if not blank(r["number"]) else None
         ))
         groups["normalization_collision"] = [
             group for group in normalized if len({r["number"] for r in group}) > 1
@@ -323,7 +401,7 @@ def _audit_registry(config: RunConfig) -> dict:
         }
         # Abort publication if Excel changed while parsing. No original is ever saved.
         current_hash = hashlib.sha256(
-            read_snapshot(config.excel, config.max_file_bytes)
+            read_snapshot(config.excel, limit)
         ).hexdigest()
         if current_hash != report["sha256"]:
             raise WorkbookRejected("SOURCE_CHANGED")

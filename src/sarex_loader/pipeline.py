@@ -7,7 +7,7 @@ from sarex_loader.audit import audit_registry
 from sarex_loader.file_safety import child_stat, directory_stat, pinned_directory, read_snapshot
 from sarex_loader.folder_resolver import FolderRules, collision_key
 from sarex_loader.journal import Journal, fingerprint
-from sarex_loader.matching import InspectionIndex, build_match_report, extract_number
+from sarex_loader.matching import InspectionIndex, NumberSuffixGuard, build_match_report
 from sarex_loader.monthly_folders import filename_date_check
 from sarex_loader.pdf_route_guard import VERSION as PDF_ROUTE_VERSION
 from sarex_loader.pdf_route_guard import destination_check
@@ -86,15 +86,15 @@ def build_plan(config, journal: Journal | None = None, *, read_tree=False,
                      for c in index.candidates if c['proposed_folder']}
         resolutions = {parts: resolve_observed_path(tree, root, parts) for root, parts in all_paths}
         tree_info = tree_summary(config.tree, tree)
+        guard = NumberSuffixGuard((c['number'] for c in index.candidates),
+                                  config.filename_separator)
         for document in tree.documents.values():
             if document.is_folder or len(document.path_ids) < 2:
                 continue
             parent = document.path_ids[-2]
             remote_names[(parent, collision_key(document.name))].add(document.id)
-            number = (config.filename_numbers or {}).get(document.name)
-            if number is None:
-                number = extract_number(document.name, config.filename_separator)
-            if number is not None:
+            for number in guard.possible_numbers(
+                    document.name, (config.filename_numbers or {}).get(document.name)):
                 remote_numbers[(parent, collision_key(number))].add(document.id)
     directory_identity = None
     matched = None

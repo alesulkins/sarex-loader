@@ -8,7 +8,7 @@ def explain_file(file):
     candidates = file.get('excel_candidates', [])
     reasons = set(file.get('reasons', []))
     if 'OUTCOME_UNKNOWN_QUARANTINED' in reasons:
-        messages.append('С этим PDF связана прежняя неопределённая операция CREATE_BUNDLE. '
+        messages.append('С этим PDF связана прежняя незавершённая или неопределённая операция. '
                         'Она изолирована без сброса прежней записи; файл не отправляется '
                         'и не перемещается. Остальные независимые PDF могут обрабатываться.')
     for failure in file.get('upload_errors', []):
@@ -35,14 +35,14 @@ def explain_file(file):
                         'При одинаковых номере и дате выбор по офису или подрядчику '
                         'автоматически не выполняется. Кандидаты: ' + rows)
     for check in file.get('filename_route_checks', []):
-        if 'excel_contractor' in check:
+        if 'excel_contractor' in check and file.get('route_confirmation') != 'confirmed':
             hints = (check.get('filename_contractors', []) + check.get('filename_offices', [])
                      + check.get('filename_scopes', []))
             messages.append(f"Расхождение имени PDF и полей Excel, строка {check.get('row')}: "
                             f"в Excel офис «{check.get('excel_office')}», подрядчик "
                             f"«{check.get('excel_contractor')}»; в имени PDF: "
-                            + ', '.join(hints) + '. Уточните исходные данные; файл пропущен. '
-                            'Создание папки само по себе этот конфликт не устраняет.')
+                            + ', '.join(hints) + '. Маршрут определяется по Excel. '
+                            'При подтверждённой папке потребуется индивидуальное решение.')
     for check in file.get('candidate_date_checks', []):
         messages.append(f"{describe(check['code'])}: строка Excel {check.get('row')}, "
                         f"дата Excel {check.get('excel_date')}, дата PDF {check.get('pdf_date')}. "
@@ -54,7 +54,7 @@ def explain_file(file):
                             'Добавьте папку месяца в указанную родительскую папку. '
                             'PDF не будет загружен до её появления и успешной повторной проверки.')
         else:
-            messages.append('Месячная папка не найдена, но отсутствие не подтверждено: '
+            messages.append('Папка месяца не найдена, но отсутствие не подтверждено: '
                             'необходимо получить полные метаданные родительской папки.')
     elif file.get('missing_component'):
         messages.append(f"Не найдена {file['missing_level']} «{file['missing_component']}»: "

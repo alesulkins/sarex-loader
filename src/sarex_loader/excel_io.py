@@ -22,6 +22,13 @@ MAX_MEMBERS = 256
 MAX_ROWS = 50000
 MAX_COLS = 64
 MAX_GRID = 1000000
+PREVIEW_FILE_BYTES = 64 * 1024**2
+PREVIEW_EXPANDED = 160 * 1024**2
+PREVIEW_MEMBER = 96 * 1024**2
+PREVIEW_GRID = 4_000_000
+QUERY_METADATA = re.compile(r"xl/(?:connections\.xml|queryTables/queryTable[1-9][0-9]*\.xml)")
+WORKSHEET_XML = re.compile(r"xl/worksheets/[^/]+\.xml")
+Q = "{" + NS + "}"
 
 
 class WorkbookRejected(ValidationError):
@@ -30,7 +37,7 @@ class WorkbookRejected(ValidationError):
         super().__init__("Книга отклонена проверкой безопасности или структуры.")
 
 
-def safe_xml(data: bytes):
+def _validate_xml(data: bytes, *, max_elements=1_000_000, worksheet=False):
     # Expat catches DTD also in UTF-16, where a byte substring check would fail.
     parser = expat.ParserCreate()
     depth = count = 0
@@ -42,8 +49,11 @@ def safe_xml(data: bytes):
         nonlocal depth, count
         depth += 1
         count += 1
-        if depth > 64 or count > 1000000:
+        if depth > 64 or count > max_elements:
             raise WorkbookRejected("XML_LIMIT")
+        if worksheet and (name.rsplit(":", 1)[-1] in ACTIVE_ELEMENTS
+                          or _active_attributes(attrs)):
+            raise WorkbookRejected("ACTIVE_CONTENT_OR_CONNECTION")
 
     def end(name):
         nonlocal depth
@@ -55,46 +65,145 @@ def safe_xml(data: bytes):
     parser.StartElementHandler = start
     parser.EndElementHandler = end
     parser.Parse(data, True)
+
+
+def safe_xml(data: bytes):
+    _validate_xml(data)
     return ET.fromstring(data)  # noqa: S314
 
 
-def preflight(data: bytes) -> list[dict]:
+ACTIVE_ELEMENTS = {"externalReferences", "externalReference", "connections", "queryTable"}
+
+
+def _active_attributes(attrs):
+    content_type = attrs.get("ContentType", "").lower()
+    return any(x in content_type for x in ("macroenabled", "vba", "macrosheet")) or (
+        attrs.get("TargetMode", "").lower() == "external"
+        and attrs.get("Type") != REL + "/hyperlink")
+
+
+def _row_dimensions(rows):
+    """Validate actual row and cell coordinates, independently of Excel's dimension tag."""
+    max_row = max_col = 1
+    seen_rows = set()
+    hidden = []
+    for row in rows:
+        number = int(row.get("r", "0"))
+        if not 1 <= number <= MAX_ROWS or number in seen_rows:
+            raise WorkbookRejected("ROW_LIMIT_OR_DUPLICATE")
+        seen_rows.add(number)
+        max_row = max(max_row, number)
+        if row.get("hidden") == "1":
+            hidden.append(number)
+        seen_columns = set()
+        for cell in row.findall(Q + "c"):
+            ref = cell.get("r", "")
+            if not re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]*", ref):
+                raise WorkbookRejected("INVALID_CELL_REFERENCE")
+            r, c = coordinate_to_tuple(ref)
+            if r != number or c > MAX_COLS or c in seen_columns:
+                raise WorkbookRejected("CELL_LIMIT_OR_DUPLICATE")
+            seen_columns.add(c)
+            max_col = max(max_col, c)
+    return max_row, max_col, hidden
+
+
+def _preview_worksheet(data):
+    """Keep sheet metadata, validate each row, and discard row XML as we go."""
+    _validate_xml(data, max_elements=PREVIEW_GRID * 3, worksheet=True)
+    events = ET.iterparse(io.BytesIO(data), events=("start", "end"))  # noqa: S314
+    stack = []
+    root = None
+
+    def rows():
+        nonlocal root
+        for event, elem in events:
+            if event == "start":
+                if not stack:
+                    root = elem
+                stack.append(elem)
+                continue
+            if (len(stack) == 3 and stack[-2].tag == Q + "sheetData"
+                    and elem.tag == Q + "row"):
+                yield elem
+                stack[-2].remove(elem)
+            stack.pop()
+
+    dimensions = _row_dimensions(rows())
+    return root, dimensions
+
+
+def preview_sheet_names(data: bytes):
+    """List names for the chooser. Full preflight still runs on the chosen input."""
+    try:
+        with ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            entries = [i for i in infos if i.filename == "xl/workbook.xml"]
+            if (len(infos) > MAX_MEMBERS or len(entries) != 1
+                    or entries[0].file_size > 1024**2):
+                raise WorkbookRejected("INVALID_XLSX")
+            with archive.open(entries[0]) as member:
+                root = safe_xml(member.read(1024**2 + 1))
+            names = tuple(e.attrib["name"] for e in root.findall(f"{Q}sheets/{Q}sheet"))
+            if (not 1 <= len(names) <= 16 or len(set(names)) != len(names)
+                    or any(not 1 <= len(name) <= 31 or not name.isprintable()
+                           for name in names)):
+                raise WorkbookRejected("SHEET_LIMIT")
+            return names
+    except WorkbookRejected:
+        raise
+    except (BadZipFile, KeyError, ValueError, OSError, RuntimeError,
+            expat.ExpatError, ET.ParseError):
+        raise WorkbookRejected("INVALID_XLSX") from None
+
+
+def preflight(data: bytes, *, sharepoint_preview=False) -> list[dict]:
     """Read every ZIP member without extraction; inspect actual cell coordinates."""
     try:
         with ZipFile(io.BytesIO(data)) as archive:
             infos = archive.infolist()
-            if len(infos) > MAX_MEMBERS or sum(x.file_size for x in infos) > MAX_EXPANDED:
+            expanded = PREVIEW_EXPANDED if sharepoint_preview else MAX_EXPANDED
+            max_member = PREVIEW_MEMBER if sharepoint_preview else MAX_MEMBER
+            max_grid = PREVIEW_GRID if sharepoint_preview else MAX_GRID
+            if len(infos) > MAX_MEMBERS or sum(x.file_size for x in infos) > expanded:
                 raise WorkbookRejected("ZIP_LIMIT")
             names = [x.filename for x in infos]
             if len(set(names)) != len(names):
                 raise WorkbookRejected("ZIP_DUPLICATE_MEMBER")
             roots = {}
+            dimensions = {}
             for info in infos:
                 name = info.filename
                 parts = PurePosixPath(name).parts
                 if name.startswith("/") or "\\" in name or ".." in parts or ":" in name:
                     raise WorkbookRejected("ZIP_UNSAFE_PATH")
-                if info.flag_bits & 1 or info.file_size > MAX_MEMBER:
+                if info.flag_bits & 1 or info.file_size > max_member:
                     raise WorkbookRejected("ZIP_LIMIT")
                 if info.file_size > max(info.compress_size, 1) * 200:
                     raise WorkbookRejected("ZIP_RATIO")
                 lower = name.lower()
+                inert_query = sharepoint_preview and QUERY_METADATA.fullmatch(name)
                 if any(x in lower for x in (
-                    "vbaproject", "externallinks/", "connections", "querytables/",
+                    "vbaproject", "externallinks/",
                     "activex/", "embeddings/", "macrosheets/", "dialogsheet", "customui/",
-                )):
+                )) or not inert_query and ("connections" in lower or "querytables/" in lower):
                     raise WorkbookRejected("ACTIVE_CONTENT_OR_CONNECTION")
                 with archive.open(info) as member:
-                    raw = member.read(MAX_MEMBER + 1)
-                if len(raw) > MAX_MEMBER or len(raw) != info.file_size:
+                    raw = member.read(max_member + 1)
+                if len(raw) > max_member or len(raw) != info.file_size:
                     raise WorkbookRejected("ZIP_LIMIT")
                 if lower.endswith((".xml", ".rels")):
-                    root = safe_xml(raw)
+                    if sharepoint_preview and WORKSHEET_XML.fullmatch(name):
+                        root, dimensions[name] = _preview_worksheet(raw)
+                    else:
+                        root = safe_xml(raw)
                     roots[name] = root
                     for element in root.iter():
                         if element.tag.rsplit("}", 1)[-1] in {
-                            "externalReferences", "externalReference", "connections", "queryTable",
-                        }:
+                            "externalReferences", "externalReference",
+                        } or (not inert_query and element.tag.rsplit("}", 1)[-1] in {
+                            "connections", "queryTable",
+                        }):
                             raise WorkbookRejected("ACTIVE_CONTENT_OR_CONNECTION")
                         content_type = element.get("ContentType", "").lower()
                         if any(x in content_type for x in ("macroenabled", "vba", "macrosheet")):
@@ -117,28 +226,13 @@ def preflight(data: bytes) -> list[dict]:
                 if not part.startswith("xl/"):
                     raise WorkbookRejected("ZIP_UNSAFE_PATH")
                 root = roots[part]
-                max_row = max_col = 1
-                seen_cells, seen_rows = set(), set()
-                hidden_rows = []
-                for row in root.findall(f"{{{NS}}}sheetData/{{{NS}}}row"):
-                    number = int(row.get("r", "0"))
-                    if not 1 <= number <= MAX_ROWS or number in seen_rows:
-                        raise WorkbookRejected("ROW_LIMIT_OR_DUPLICATE")
-                    seen_rows.add(number)
-                    max_row = max(max_row, number)
-                    if row.get("hidden") == "1":
-                        hidden_rows.append(number)
-                    for cell in row.findall(f"{{{NS}}}c"):
-                        ref = cell.get("r", "")
-                        if not re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]*", ref):
-                            raise WorkbookRejected("INVALID_CELL_REFERENCE")
-                        r, c = coordinate_to_tuple(ref)
-                        if r != number or c > MAX_COLS or ref in seen_cells:
-                            raise WorkbookRejected("CELL_LIMIT_OR_DUPLICATE")
-                        seen_cells.add(ref)
-                        max_col = max(max_col, c)
+                if part in dimensions:
+                    max_row, max_col, hidden_rows = dimensions[part]
+                else:
+                    max_row, max_col, hidden_rows = _row_dimensions(
+                        root.findall(f"{Q}sheetData/{Q}row"))
                 total_grid += max_row * max_col
-                if total_grid > MAX_GRID:
+                if total_grid > max_grid:
                     raise WorkbookRejected("CELL_LIMIT_OR_DUPLICATE")
                 rel_path = posixpath.join(posixpath.dirname(part), "_rels",
                                          posixpath.basename(part) + ".rels")

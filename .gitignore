@@ -76,3 +76,7 @@ __pycache__/
 !/tests/test_folder_toggle.py
 !/tests/test_number_separator.py
 !/tests/test_production_quarantine.py
+!/tests/test_sharepoint_preview.py
+!/tests/test_optimized_sources.py
+!/tests/production_scale_probe.py
+!/tests/test_desktop.py

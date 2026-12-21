@@ -23,5 +23,5 @@ py -3 "%~dp0start.py" %*
 :completed
 set SAREX_EXIT=%errorlevel%
 :finish
-if "%~1"=="" pause
+if "%~1"=="" if not "%SAREX_EXIT%"=="0" pause
 exit /b %SAREX_EXIT%

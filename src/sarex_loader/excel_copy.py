@@ -15,11 +15,13 @@ from zipfile import ZipFile
 
 from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter
 
-from sarex_loader.audit import HEADERS
+from sarex_loader.audit import HEADERS, SHEET_PROFILES, blank, inspection_number, preview_headers
 from sarex_loader.excel_io import (
     MAX_EXPANDED,
     MAX_MEMBER,
     NS,
+    PREVIEW_EXPANDED,
+    PREVIEW_MEMBER,
     REL,
     open_readonly,
     preflight,
@@ -51,7 +53,7 @@ def _tag_end(data, start):
     raise ValidationError('Некорректная разметка листа.')
 
 
-def _patch_sheet(data: bytes, changes: dict[str, str]) -> bytes:
+def _patch_sheet(data: bytes, changes: dict[str, str], max_member: int) -> bytes:
     try:
         data.decode('utf-8')
     except UnicodeError:
@@ -117,14 +119,15 @@ def _patch_sheet(data: bytes, changes: dict[str, str]) -> bytes:
         previous = end
     pieces.append(data[previous:])
     result = b''.join(pieces)
-    if len(result) > MAX_MEMBER:
+    if len(result) > max_member:
         raise ValidationError('Копия листа превышает лимит.')
     return result
 
 
 def make_url_copy(data: bytes, expected_sha256: str, updates: list[URLUpdate], *,
-                  approved_document_ids: tuple[int, ...] | None = None) -> bytes:
-    """Validate exact row identity/number and never replace a value, formula or hyperlink."""
+                  approved_document_ids: tuple[int, ...] | None = None,
+                  selected_sheet: str | None = None, profile: str | None = None) -> bytes:
+    """Validate row identity and preserve existing URLs, formulas and hyperlinks."""
     if hashlib.sha256(data).hexdigest() != expected_sha256:
         raise ValidationError('INPUT_CHANGED: Excel не совпадает с аудитом.')
     # Opt-in for reviewed local recovery only; mock upload retains its isolated origin.
@@ -139,11 +142,17 @@ def make_url_copy(data: bytes, expected_sha256: str, updates: list[URLUpdate], *
                        or u.url != f'https://lk.sarex.io/documentations/{i}'
                        for u, i in zip(updates, approved_document_ids, strict=True))):
             raise ValidationError('Нужны явно проверенные назначения ID для локальной копии.')
-    metadata = {s['name']: s for s in preflight(data)}
+    sharepoint = selected_sheet is not None
+    metadata = {s['name']: s for s in preflight(data, sharepoint_preview=sharepoint)}
+    if sharepoint and (profile not in {'sk', 'vk'} or selected_sheet not in metadata
+                       or SHEET_PROFILES.get(selected_sheet, profile) != profile):
+        raise ValidationError('Для копии нужен проверенный лист своего профиля.')
     by_sheet = {}
     for update in updates:
         if (type(update) is not URLUpdate or type(update.row) is not int or update.row < 2
-                or update.sheet not in metadata or not isinstance(update.url, str)
+                or update.sheet not in metadata
+                or sharepoint and update.sheet != selected_sheet
+                or not isinstance(update.url, str)
                 or approved_document_ids is None and not re.fullmatch(
                     r'https://upload\.example\.invalid/documentations/[1-9][0-9]{0,18}',
                     update.url)):
@@ -152,17 +161,23 @@ def make_url_copy(data: bytes, expected_sha256: str, updates: list[URLUpdate], *
         if update.row in rows:
             raise ValidationError('Повтор назначения URL для одной строки.')
         rows[update.row] = update
+    if sharepoint and not by_sheet:
+        return data
     changes = {}
     workbook = open_readonly(data)
     try:
         for sheet_name, rows in by_sheet.items():
             sheet = workbook[sheet_name]
             meta = metadata[sheet_name]
+            if sharepoint:
+                sheet.reset_dimensions()
             iterator = sheet.iter_rows(max_row=meta['max_row'], max_col=meta['max_column'])
-            headers = [c.value for c in next(iterator)]
-            if any(headers.count(h) != 1 for h in HEADERS):
+            headers = [c.value if c.data_type not in {'f', 'e'} else None for c in next(iterator)]
+            expected = preview_headers(headers, profile, sheet_name) if sharepoint else HEADERS
+            if any(headers.count(h) != 1 for h in expected):
                 raise ValidationError('Неверные заголовки для записи URL.')
-            columns = {h: headers.index(h) for h in HEADERS}
+            columns = {h: headers.index(source)
+                       for h, source in zip(HEADERS, expected, strict=True)}
             found = {}
             for number, cells in enumerate(iterator, 2):
                 if number not in rows:
@@ -170,9 +185,11 @@ def make_url_copy(data: bytes, expected_sha256: str, updates: list[URLUpdate], *
                 update = rows[number]
                 cell = cells[columns['URL']]
                 ref = f"{get_column_letter(columns['URL'] + 1)}{number}"
+                empty = blank(cell.value) if sharepoint else cell.value in (None, '')
                 if (str(cells[columns['ID']].value) != update.row_id
-                        or cells[columns['Номер']].value != update.number
-                        or cell.value not in (None, '') or cell.data_type in {'f', 'e'}
+                        or not isinstance(update.number, str) or not update.number
+                        or inspection_number(cells[columns['Номер']]) != update.number
+                        or not empty or cell.data_type in {'f', 'e'}
                         or ref in meta['hyperlinks'] or meta['merged']):
                     raise ValidationError('Строка изменена, URL заполнен или неоднозначен.')
                 found[ref] = update.url
@@ -193,18 +210,22 @@ def make_url_copy(data: bytes, expected_sha256: str, updates: list[URLUpdate], *
                 target = relationships[sheet.get(f'{{{REL}}}id')].get('Target')
                 parts[posixpath.normpath(posixpath.join('xl', target)).lstrip('/')] = (
                     changes[sheet.get('name')])
+        if len(parts) != len(changes):
+            raise ValidationError('Не найдена разметка листа для записи URL.')
         buffer = io.BytesIO()
+        max_member = PREVIEW_MEMBER if sharepoint else MAX_MEMBER
+        max_expanded = PREVIEW_EXPANDED if sharepoint else MAX_EXPANDED
         with ZipFile(buffer, 'w') as destination:
             destination.comment = source.comment
             total = 0
             for info in source.infolist():
                 raw = source.read(info)
                 if info.filename in parts:
-                    raw = _patch_sheet(raw, parts[info.filename])
+                    raw = _patch_sheet(raw, parts[info.filename], max_member)
                 total += len(raw)
-                if total > MAX_EXPANDED:
+                if total > max_expanded:
                     raise ValidationError('Копия Excel превышает лимит распаковки.')
                 destination.writestr(info, raw)
         result = buffer.getvalue()
-    preflight(result)
+    preflight(result, sharepoint_preview=sharepoint)
     return result

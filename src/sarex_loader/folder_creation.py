@@ -183,7 +183,7 @@ def finish_mock_upload(
     if upload_result.get("outcome_unknown"):
         return {"message": describe("OUTCOME_UNKNOWN"), "outcomes": []}
     if not plans:
-        return {"message": "Отсутствующих месячных папок нет.", "outcomes": []}
+        return {"message": "Отсутствующих папок месяцев нет.", "outcomes": []}
     tell("Не найдены необходимые папки:")
     for plan in plans:
         tell(plan["full_path"])

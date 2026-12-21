@@ -11,6 +11,7 @@ from pathlib import Path
 from sarex_loader import acceptance_scope as scope
 from sarex_loader.api_client import ApiSettings, SarexClient
 from sarex_loader.config import RunConfig
+from sarex_loader.console import printable_console_text
 from sarex_loader.excel_copy import URLUpdate, make_url_copy
 from sarex_loader.file_safety import read_snapshot
 from sarex_loader.folder_resolver import FolderResolver
@@ -29,6 +30,30 @@ from sarex_loader.reports import _write_bundle
 from sarex_loader.safety import ValidationError
 from sarex_loader.single_test_scope import TEST_DISK_ID, TEST_ROOT_ID, verify_target_document
 from sarex_loader.tree_source import add_response
+
+
+def target_details(index, folder):
+    """Display names are GET evidence. Only the pinned IDs define the test scope."""
+    path = scope.TARGET_PATHS[folder]
+    names = []
+    for pos, identifier in enumerate(path):
+        node = index.documents.get(identifier)
+        if not node or not node.is_folder or node.path_ids != path[:pos + 1]:
+            raise ValidationError('Не подтверждён путь к папке 99-Тест.')
+        names.append(node.name)
+    if names[path.index(TEST_ROOT_ID)] != '99-Тест':
+        raise ValidationError('Название корня 99-Тест изменилось.')
+    return {'root_id': TEST_ROOT_ID, 'folder_id': folder, 'parent_id': path[-2],
+            'root_url': f'https://lk.sarex.io/documentations/{TEST_ROOT_ID}',
+            'folder_url': f'https://lk.sarex.io/documentations/{folder}',
+            'folder_path': names}
+
+
+def show_target(target):
+    print(f"Корень 99-Тест (ID {target['root_id']}): {target['root_url']}")
+    print('Путь: ' + printable_console_text(' → '.join(target['folder_path'])))
+    print(f"Цель (ID {target['folder_id']}, parent_id={target['parent_id']}): "
+          f"{target['folder_url']}")
 
 
 def read_targets(token_provider):
@@ -155,7 +180,11 @@ def run(*, output, confirmed=False, expected_plan=None):
             raise ValidationError('OUTCOME_UNKNOWN: тест остановлен; повтор POST запрещён.')
         check_duplicates(index, operations, checkpoints)
         digest = fingerprint(context)
+        destinations = [target_details(index, folder) for folder in scope.TARGET_PATHS]
+        for destination in destinations:
+            show_target(destination)
         summary = {'plan_sha256': digest, 'manifest_sha256': scope.MANIFEST_SHA256,
+                   'destinations': destinations,
                    'mode': 'TWO_FOLDER_ACCEPTANCE', 'dry_run': not confirmed,
                    'folders': evidence, 'operations': operations,
                    'server_completeness': 'UNKNOWN', 'max_documents': 2,
@@ -173,6 +202,8 @@ def run(*, output, confirmed=False, expected_plan=None):
             journal.register(context, operations)
             # Re-check after the exclusive lock, immediately before the loader.
             fresh, summary['pre_post_get'] = read_targets(token_provider)
+            if destinations != [target_details(fresh, folder) for folder in scope.TARGET_PATHS]:
+                raise ValidationError('Тестовый путь изменился. Отправка отменена.')
             check_duplicates(fresh, operations, journal.checkpoints())
             result = _execute_batch(config, {'max_documents': 2}, report, operations, journal,
                                     False, False, token_provider, acceptance=True)
@@ -191,24 +222,3 @@ def run(*, output, confirmed=False, expected_plan=None):
                                                                indent=2).encode()},
                           [config.input_root, scope.journal_path()])
         return summary
-
-
-def command(argv):
-    """Only a fixed acceptance subcommand; production -load remains disabled."""
-    from sarex_loader.api_models import ApiError
-    from sarex_loader.upload_workflow import run_acceptance_upload
-
-    confirmed = len(argv) == 3 and argv[0] == '--confirm-test-upload'
-    if not (len(argv) == 1 or confirmed):
-        raise ValidationError('Нужен новый каталог результата; для записи — флаг и SHA-256 плана.')
-    try:
-        result = run_acceptance_upload(output=argv[-1], confirmed=confirmed,
-                                       expected_plan=argv[1] if confirmed else None)
-    except ApiError as exc:
-        raise ValidationError('Проверка тестовых целей через API не завершена: '
-                              f'{exc.code.value}. Запись запрещена.') from None
-    print('Тестовый план SHA-256: ' + result['plan_sha256'])
-    print('Проверка завершена.' if not confirmed else
-          f"Загружено: {result['uploaded']}; подтверждено ранее: {result['already_confirmed']}; "
-          f"URL в новой копии: {result['urls_written']}; ошибок: {len(result['errors'])}.")
-    return 3 if result.get('stopped') else 0

@@ -1,18 +1,23 @@
 """Explicit SK/VK upload scope, separate from every historical 99-Test exception."""
 
+import json
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
+from types import MappingProxyType
 
 from sarex_loader.api_models import parse_document
 from sarex_loader.folder_resolver import collision_key, safe_component
-from sarex_loader.journal import BATCH_CONFIRMATION_POLICY, fingerprint
+from sarex_loader.journal import BATCH_CONFIRMATION_POLICY, canonical, fingerprint
 from sarex_loader.recursive_gateway import PROFILE_ROOTS
 from sarex_loader.safety import ValidationError
 from sarex_loader.single_test_scope import TEST_DISK_ID
 
 CONTEXT = {"mode": "production-ledger-v1", "disk_id": TEST_DISK_ID}
+PARTIAL_PHASES = {'BUNDLE_CREATED': 'CREATE_BUNDLE', 'FILE_SENT': 'UPLOAD_SINGLE',
+                  'FINISHED': 'UPLOAD_FINISH'}
 
 
 def journal_path():
@@ -81,28 +86,37 @@ def validate_item(item):
         or not re.fullmatch("[0-9a-f]{64}", item.get("pdf_sha256", ""))
         or item.get("document_type") != "pdf"
         or item.get("file_key") != "pdf"
+        or ("registry_row_sha256" in item and (
+            not isinstance(item["registry_row_sha256"], str)
+            or not re.fullmatch("[0-9a-f]{64}", item["registry_row_sha256"])))
     ):
         raise ValidationError("Рабочий PDF или назначение не прошли проверку области загрузки.")
+    if 'approved_date_mismatch' in item:
+        from sarex_loader.matching import pdf_calendar_date
+
+        pdf_day = pdf_calendar_date(item['filename'])
+        try:
+            excel_day = date.fromisoformat(item['bundle_date'][:10]).isoformat()
+        except (KeyError, TypeError, ValueError):
+            raise ValidationError('Некорректная подтверждённая дата Excel.') from None
+        if (pdf_day is None or pdf_day == excel_day or item['approved_date_mismatch'] != {
+                'pdf_date': pdf_day, 'excel_date': excel_day}):
+            raise ValidationError('Подтверждённое расхождение дат не соответствует PDF и Excel.')
     return root, tuple(path)
 
 
-def isolated_bundle_intents(journal, *, active_key=None):
-    """Read-only quarantine of pre-PDF unknowns; never settle or replay an intent.
+def isolated_upload_intents(journal, *, active_key=None):
+    """Keep incomplete operations immutable and exclude them from a new plan.
 
-    Only CREATE_BUNDLE without any saved response ID is eligible. All later,
-    partially confirmed or unrecognized states retain the global stop.
-    The currently executing intent is allowed to progress within its transport.
+    Every isolated entry must have a valid permanent production identity.
+    The currently executing intent alone may progress within its transport.
+    A fresh plan may send independent documents after reviewing the quarantine.
     """
     pending = {}
-    for key, checkpoint in journal.checkpoints().items():
-        state = checkpoint['state']
-        if state in {'PLANNED', 'ATTACHED', 'DOCUMENT_CREATED', 'DOCUMENT_VERIFIED'}:
+    for key, state in journal.unfinished_states().items():
+        if key == active_key and (state == 'IN_FLIGHT' or state in PARTIAL_PHASES):
             continue
-        if key == active_key and state in {'IN_FLIGHT', 'BUNDLE_CREATED', 'FILE_SENT', 'FINISHED'}:
-            continue
-        if (state != 'OUTCOME_UNKNOWN' or checkpoint['phase'] != 'CREATE_BUNDLE'
-                or checkpoint['bundle_id'] is not None or checkpoint['document_id'] is not None
-                or journal.response_candidates(key)):
+        if state != 'OUTCOME_UNKNOWN' and state not in PARTIAL_PHASES:
             raise ValidationError('OUTCOME_UNKNOWN_OR_INCOMPLETE: нужна сверка журнала; '
                                   'POST запрещён.')
         item = journal.operation(key)
@@ -126,32 +140,75 @@ def quarantine_conflicts(item, pending):
         item.get('pdf_sha256') and item['pdf_sha256'] == previous['pdf_sha256']
         or text(item.get('filename')) == text(previous['filename'])
         or item.get('registry_type') == previous['registry_type']
-        and text(previous['number']) in {
-            text(item.get('number')), text(item.get('extracted_number'))})]
+        and (text(previous['number']) in {
+            text(item.get('number')), text(item.get('extracted_number'))}
+            or isinstance(item.get('number'), str)
+            and text(previous['filename']).endswith('-' + text(item['number']) + '.pdf')))]
+
+
+@dataclass(frozen=True)
+class ApprovedOperations(Mapping):
+    """Immutable serialized plan; returned operations are independent copies."""
+
+    entries: Mapping
+
+    def __getitem__(self, key):
+        return json.loads(self.entries[key])
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __len__(self):
+        return len(self.entries)
 
 
 @dataclass(frozen=True)
 class ProductionScope:
     root_id: int
     root_path: tuple
-    approved: dict
+    approved: Mapping
     plan_sha256: str
     quarantined_keys: frozenset = frozenset()
+
+    def __post_init__(self):
+        snapshot = json.loads(canonical(dict(self.approved)))
+        if fingerprint(snapshot) != self.plan_sha256:
+            raise ValidationError('Рабочий план изменён после подтверждения.')
+        object.__setattr__(self, 'approved', ApprovedOperations(
+            MappingProxyType({key: canonical(item) for key, item in snapshot.items()})))
+
+    def isolate_failed_upload(self, journal, key, *, source_failed=False):
+        """Only isolate one new durable unknown or a locally interrupted PDF."""
+        journal._check_writable()
+        checkpoint = journal.checkpoint(key)
+        state = checkpoint['state']
+        partial = (source_failed and state in PARTIAL_PHASES
+                   and checkpoint['phase'] == PARTIAL_PHASES[state]
+                   and checkpoint['bundle_id'] and checkpoint['document_id'] is None)
+        if (journal.path != journal_path()
+                or key not in self.approved or journal.operation(key) != self.approved[key]
+                or not (state == 'OUTCOME_UNKNOWN' or partial)):
+            raise ValidationError('Нельзя подтвердить изоляцию новой операции.')
+        pending = isolated_upload_intents(journal)
+        if key in self.quarantined_keys or pending.keys() != self.quarantined_keys | {key}:
+            raise ValidationError('Появилось другое неопределённое состояние журнала.')
+        return replace(self, quarantined_keys=frozenset(pending)), pending
 
     def validate(self, journal, key):
         if (
             journal.path != journal_path()
-            or fingerprint(self.approved) != self.plan_sha256
             or key not in self.approved
-            or journal.operation(key) != self.approved[key]
         ):
             raise ValidationError("Рабочий план или журнал изменён после подтверждения.")
-        root, path = validate_item(journal.operation(key))
+        item = journal.operation(key)
+        if item != self.approved[key]:
+            raise ValidationError("Рабочий план или журнал изменён после подтверждения.")
+        root, path = validate_item(item)
         if root != self.root_id or path[: len(self.root_path)] != self.root_path:
             raise ValidationError("Папка находится вне выбранного корня.")
-        pending = isolated_bundle_intents(journal, active_key=key)
-        if (pending.keys() - self.quarantined_keys
-                or quarantine_conflicts(self.approved[key], pending)):
+        pending = isolated_upload_intents(journal, active_key=key)
+        if (key in self.quarantined_keys or pending.keys() - self.quarantined_keys
+                or quarantine_conflicts(item, pending)):
             raise ValidationError('OUTCOME_UNKNOWN: эта отправка запрещена; нужна сверка.')
         return path[-1], path
 

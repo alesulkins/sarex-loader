@@ -46,6 +46,8 @@ root_id = "2066367"
 "ООО \"Хедмайнер\" (НК)" = "Хедмайнер (НК) (р.Шуман)"
 "ООО \"СК \"ТаймырСтройМонтаж\"" = "ТСМ"
 
+"ООО \"ДТК Ямал\"" = "ДТК Ямал"
+"ЗАО \"КРОК инкорпорейтед\" (АСУ ГТК)" = "КРОК (АСУ ГТК)"
 "ООО \"КСТ\"" = "КСТ"
 "РСУ (Водозабор)" = "РСУ (Водозабор)"
 "ООО \"НерудТрейдГрупп\" (МОСТ)" = "НерудТрейдГрупп (МОСТ)"
@@ -197,6 +199,17 @@ components = ["{office}", "{company}", "Инспекции", "{month}"]
 office = "04-ИиТС (И)"
 contractor = "КРОК (ИТИиСС)"
 components = ["{office}", "{contractor}", "Инспекции", "{month}"]
+
+[[registries.folder_routes]]
+office = "03-ИиТС (ТС)"
+contractor = "ДТК Ямал"
+components = ["{office}", "{contractor}", "Инспекции", "{month}"]
+
+[[registries.folder_routes]]
+office = "04-ИиТС (И)"
+contractor = "КРОК (АСУ ГТК)"
+components = ["{office}", "{contractor}", "Инспекции", "{month}"]
+
 [[registries]]
 excel = "registry-vk.xlsx"
 inspection_type = "vk"
@@ -244,6 +257,9 @@ root_id = "2067117"
 "ООО \"НЕРУД ТРЕЙД ГРУПП\" (ПАД)" = "НерудТрейдГрупп (ПАД)"
 "ООО \"БиДжи ИНЖИНИРИНГ\" (ВЖК)" = "БиДжи Инжиниринг (ВЖК)"
 "АО \"Норильск-Телеком\"" = "Норильск-Телеком"
+"ООО \"СК \"ТаймырСтройМонтаж\"" = "ТСМ"
+"АО \"Нефтегазмонтаж\"" = "Нефтегазмонтаж"
+"ЗАО \"КРОК инкорпорейтед\" (АСУ ГТК)" = "КРОК (АСУ ГТК)"
 
 [[registries.folder_routes]]
 office = "01-ОФ"
@@ -381,6 +397,21 @@ components = ["{office}", "{contractor}", "{month}"]
 office = "07-ИТ"
 contractor = "Норильск-Телеком"
 components = ["{office}", "{month}"]
+
+[[registries.folder_routes]]
+office = "04-ППИ/ИиТС(И)"
+contractor = "ТСМ"
+components = ["{office}", "{contractor}", "{month}"]
+
+[[registries.folder_routes]]
+office = "06-МГ"
+contractor = "Нефтегазмонтаж"
+components = ["{office}", "{month}"]
+
+[[registries.folder_routes]]
+office = "04-ППИ/ИиТС(И)"
+contractor = "КРОК (АСУ ГТК)"
+components = ["{office}", "{contractor}", "{month}"]
 
 [tree]
 source = "gateway"

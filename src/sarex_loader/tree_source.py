@@ -146,40 +146,46 @@ def read_tree(source, paths, *, allow_browser=False, checkpoint=None, progress=N
 
         collect_browser_tree(source, paths, index)
     else:
-        total = 0
-        observation = None
-        parts = {}
-        for path, digest in source.exports:
-            raw = read_snapshot(path, source.max_response_bytes)
-            total += len(raw)
-            if total > 128 * 1024**2 or hashlib.sha256(raw).hexdigest() != digest:
-                raise ValidationError('TREE_SOURCE_CHANGED_OR_LIMIT')
-            add_response(index, raw, source.max_response_bytes)
-            envelope = decode_payload(raw, max_nodes=MAX_GATEWAY_NODES)
-            if '_sarex_loader' in envelope:
-                if observation is not None:
-                    raise ValidationError('TREE_OBSERVATION_INVALID')
-                observation = envelope['_sarex_loader']
-            if '_sarex_part' in envelope:
-                number = envelope['_sarex_part']
-                if type(number) is not int or not 0 <= number < 256 or number in parts:
-                    raise ValidationError('TREE_SNAPSHOT_PARTS_INVALID')
-                parts[number] = hashlib.sha256(_snapshot_bytes(
-                    {'documents': envelope['documents']})).hexdigest()
-        if parts or isinstance(observation, dict) and 'parts_sha256' in observation:
-            expected = observation.get('parts_sha256') if isinstance(observation, dict) else None
-            if (type(expected) is not list or len(expected) != len(source.exports)
-                    or set(parts) != set(range(len(expected)))
-                    or [parts[i] for i in range(len(expected))] != expected):
-                raise ValidationError('TREE_SNAPSHOT_PARTS_INVALID')
-        if observation is not None:
-            restore_observation(source, index, observation)
-        if source.queried_folder_ids is not None:
-            if any(i not in index.documents or not index.documents[i].is_folder
-                   for i in source.queried_folder_ids):
-                raise ValidationError('TREE_REQUEST_SCOPE_UNVERIFIED: нет объявленной папки.')
-            index.queried_folders.update(source.queried_folder_ids)
+        load_tree_payloads(
+            source, index, ((read_snapshot(path, source.max_response_bytes), digest)
+                            for path, digest in source.exports))
     return index
+
+
+def load_tree_payloads(source, index, payloads):
+    total = count = 0
+    observation = None
+    parts = {}
+    for raw, digest in payloads:
+        count += 1
+        total += len(raw)
+        if total > 128 * 1024**2 or hashlib.sha256(raw).hexdigest() != digest:
+            raise ValidationError('TREE_SOURCE_CHANGED_OR_LIMIT')
+        add_response(index, raw, source.max_response_bytes)
+        envelope = decode_payload(raw, max_nodes=MAX_GATEWAY_NODES)
+        if '_sarex_loader' in envelope:
+            if observation is not None:
+                raise ValidationError('TREE_OBSERVATION_INVALID')
+            observation = envelope['_sarex_loader']
+        if '_sarex_part' in envelope:
+            number = envelope['_sarex_part']
+            if type(number) is not int or not 0 <= number < 256 or number in parts:
+                raise ValidationError('TREE_SNAPSHOT_PARTS_INVALID')
+            parts[number] = hashlib.sha256(_snapshot_bytes(
+                {'documents': envelope['documents']})).hexdigest()
+    if parts or isinstance(observation, dict) and 'parts_sha256' in observation:
+        expected = observation.get('parts_sha256') if isinstance(observation, dict) else None
+        if (type(expected) is not list or len(expected) != count
+                or set(parts) != set(range(len(expected)))
+                or [parts[i] for i in range(len(expected))] != expected):
+            raise ValidationError('TREE_SNAPSHOT_PARTS_INVALID')
+    if observation is not None:
+        restore_observation(source, index, observation)
+    if source.queried_folder_ids is not None:
+        if any(i not in index.documents or not index.documents[i].is_folder
+               for i in source.queried_folder_ids):
+            raise ValidationError('TREE_REQUEST_SCOPE_UNVERIFIED: нет объявленной папки.')
+        index.queried_folders.update(source.queried_folder_ids)
 
 
 def validate_tree_mode(source, allow_browser):
@@ -261,6 +267,8 @@ def tree_summary(source, index):
         result['refresh_metrics'] = index.refresh_metrics
         if index.refresh_metrics.get('resumed_checkpoint'):
             result['freshness'] = 'RESUMED_MULTI_SESSION_OBSERVATION'
+    if hasattr(index, 'preview_cache_info'):
+        result['preview_cache'] = index.preview_cache_info
     result['operational_acceptance'] = acceptance_summary(index)
     return result
 

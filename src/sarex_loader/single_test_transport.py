@@ -179,8 +179,8 @@ class SingleTestHTTPSTransport(ReadOnlyHTTPSTransport):
             if type(journal) is not Journal:
                 raise ValidationError('Нужен SQLite-журнал теста.')
             validate_journal(journal)
-            ledger = journal_path()
             parent, path_ids = validate_item(journal.operation(key))
+            ledger = journal_path(parent)
         if production is not None:
             from sarex_loader.production_scope import ProductionScope, journal_path
 
@@ -213,8 +213,8 @@ class SingleTestHTTPSTransport(ReadOnlyHTTPSTransport):
                 or not url_only and production is None and any(c['state'] not in {
                     'PLANNED', 'BLOCKED', 'ATTACHED', *BATCH_DOCUMENT_STATES}
                     for c in journal.checkpoints().values())
-                or state == 'PLANNED' and any(c['state'] == 'DOCUMENT_CREATED'
-                                             for c in journal.checkpoints().values())):
+                or production is None and state == 'PLANNED' and any(
+                    c['state'] == 'DOCUMENT_CREATED' for c in journal.checkpoints().values())):
             raise ValidationError('BATCH_RECONCILIATION_REQUIRED')
         self = cls.__new__(cls)
         ReadOnlyHTTPSTransport.__init__(
@@ -364,6 +364,13 @@ class SingleTestHTTPSTransport(ReadOnlyHTTPSTransport):
                 self._response_diagnostic.update(request_shape(expected))
         return host, path, body, headers
 
+    def _previous_candidate(self, field, identifier):
+        production = getattr(self, '_production', None)
+        return production is not None and any(
+            candidate[field] == identifier
+            for key in production.quarantined_keys
+            for candidate in self._journal.response_candidates(key))
+
     def _accept(self, value):
         if self._cursor < len(self._preflight):
             route = self._preflight[self._cursor]
@@ -389,9 +396,9 @@ class SingleTestHTTPSTransport(ReadOnlyHTTPSTransport):
             if self._phase == 'PLANNED':
                 if bundle.upload_status not in (None, 'created'):
                     raise ValidationError('UNEXPECTED_BUNDLE_STATUS')
-                if self._batch and (bundle.id == 'ff8537eb-9b1f-455f-acc8-6b17fe0f3354' or any(
-                        k != self._key and c['bundle_id'] == bundle.id
-                        for k, c in self._journal.checkpoints().items())):
+                if self._batch and (bundle.id == 'ff8537eb-9b1f-455f-acc8-6b17fe0f3354'
+                        or self._journal.identifier_used(self._key, bundle_id=bundle.id)
+                        or self._previous_candidate('bundle_id', bundle.id)):
                     raise ValidationError('BATCH_BUNDLE_ID_REUSED')
                 self._bundle, self._phase = bundle.id, 'BUNDLE_CREATED'
             else:
@@ -401,9 +408,9 @@ class SingleTestHTTPSTransport(ReadOnlyHTTPSTransport):
         elif self._phase in {'FINISHED', 'ATTACHED', *BATCH_DOCUMENT_STATES}:
             document = parse_document(value)
             identifier = document.id if self._phase == 'FINISHED' else self._document
-            if self._batch and (identifier == 7978396 or any(
-                    k != self._key and c['document_id'] == identifier
-                    for k, c in self._journal.checkpoints().items())):
+            if self._batch and (identifier == 7978396
+                    or self._journal.identifier_used(self._key, document_id=identifier)
+                    or self._previous_candidate('document_id', identifier)):
                 raise ValidationError('BATCH_DOCUMENT_ID_REUSED')
             verify_created_document(document, identifier, require_path=self._phase != 'FINISHED',
                                     expected_filename=self._config.filename,

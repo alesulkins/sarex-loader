@@ -3,7 +3,8 @@
 import re
 import unicodedata
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 
 from sarex_loader.safety import ValidationError
 
@@ -39,6 +40,30 @@ def calendar_month(name):
     if match:
         return f'{match[2]}-{MONTHS.index(match[1]) + 1:02d}'
     return None
+
+
+def grouped_month_name(root_id, parent_id, month):
+    """Customer-confirmed historical VK period, never infer groups from folder names."""
+    if (str(root_id) == '2067117' and parent_id == 4767813
+            and re.fullmatch(r'2025-0[1-6]', month)):
+        return '0.Январь-июнь 2025'
+    return None
+
+
+def legacy_day_month(documents, folder_id):
+    """Historical VK 06-МГ/month/DD.MM.YYYY branch, used for read-only evidence."""
+    folder = documents.get(folder_id)
+    if not folder or not folder.is_folder or folder.path_ids[-4:-2] != (2067117, 2067254):
+        return None
+    month = documents.get(folder.path_ids[-2])
+    match = re.fullmatch(r'([0-9]{2})\.([0-9]{2})\.([0-9]{4})', folder.name)
+    if not match or not month or not month.is_folder:
+        return None
+    try:
+        day = date(int(match[3]), int(match[2]), int(match[1])).isoformat()
+    except ValueError:
+        return None
+    return (month.id, day) if calendar_month(month.name) == day[:7] else None
 
 
 def tree_component(value):
@@ -90,6 +115,7 @@ class FolderRules:
     inspection_folder: str
     prefix: tuple[str, ...] = ()
     layouts: tuple[dict, ...] = ()
+    discovered: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.root_id, str) or not re.fullmatch(r'[1-9][0-9]{0,18}', self.root_id):
@@ -140,7 +166,22 @@ class FolderRules:
             layouts.append(validated)
         object.__setattr__(self, 'layouts', tuple(layouts))
 
+    @staticmethod
+    def record_key(record):
+        return tuple(str(record.get(k)) for k in (
+            'sheet', 'row', 'id_key', 'number', 'date', 'office', 'contractor', 'month'))
+
     def propose(self, record: dict) -> tuple[dict | None, str | None]:
+        proposal, error = self._propose(record)
+        if learned := self.discovered.get(self.record_key(record)):
+            if (error in {'OFFICE_MAPPING_MISSING', 'CONTRACTOR_MAPPING_MISSING',
+                          'ROUTE_NOT_CONFIGURED'}
+                    or proposal and learned.get('discovered_route', {}).get(
+                        'replaces_missing_parent')):
+                return learned, None
+        return proposal, error
+
+    def _propose(self, record: dict) -> tuple[dict | None, str | None]:
         office, contractor, month = (record.get(k) for k in ('office', 'contractor', 'month'))
         if not isinstance(office, str) or office not in self.offices:
             return None, 'OFFICE_MAPPING_MISSING'
@@ -248,6 +289,11 @@ class FolderResolver:
             return FolderResolution(None, 'FOLDER_NOT_RESOLVED_IN_SNAPSHOT')
         month = re.fullmatch(r'\{month:([0-9]{4}-(?:0[1-9]|1[0-2]))\}', name)
         if month:
+            parent = self.documents.get(parent_id)
+            if parent and 2067117 in parent.path_ids:
+                grouped = grouped_month_name(2067117, parent_id, month[1])
+                if grouped:
+                    return self.child(parent_id, grouped)
             ids = self.months.get((parent_id, month[1]), ())
             if len(ids) > 1:
                 return FolderResolution(None, 'AMBIGUOUS_FOLDER')

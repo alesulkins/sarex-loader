@@ -312,6 +312,23 @@ class Journal:
                 for key, state, phase, bundle, document, url in self._db.execute(
                     'SELECT key,state,phase,bundle_id,document_id,url_status FROM operations')}
 
+    def unfinished_states(self):
+        """Query current unsafe states without constructing all historical checkpoints."""
+        return dict(self._db.execute(
+            "SELECT key,state FROM operations WHERE state NOT IN "
+            "('PLANNED','ATTACHED','DOCUMENT_CREATED','DOCUMENT_VERIFIED')"))
+
+    def identifier_used(self, key, *, bundle_id=None, document_id=None):
+        """Check confirmed identifiers across the entire ledger, excluding this intent."""
+        if (bundle_id is None) == (document_id is None):
+            raise ValidationError('Нужен один проверяемый идентификатор.')
+        if bundle_id is not None:
+            query, identifier = 'SELECT 1 FROM operations WHERE bundle_id=?', bundle_id
+        else:
+            query, identifier = 'SELECT 1 FROM operations WHERE document_id=?', document_id
+        return self._db.execute(query + ' AND key<>? LIMIT 1',
+                                (identifier, key)).fetchone() is not None
+
     def register_production(self, operations):
         """Append immutable intents ONLY to the new permanent production ledger.
 
@@ -320,7 +337,7 @@ class Journal:
         """
         from sarex_loader.production_scope import (
             CONTEXT,
-            isolated_bundle_intents,
+            isolated_upload_intents,
             journal_path,
             operation_key,
             quarantine_conflicts,
@@ -333,7 +350,7 @@ class Journal:
         previous = self._db.execute("SELECT value FROM meta WHERE key='context'").fetchone()
         if previous not in (None, (fingerprint(CONTEXT),)):
             raise ValidationError('Исторический журнал нельзя использовать как рабочий.')
-        pending = isolated_bundle_intents(self)
+        pending = isolated_upload_intents(self)
         additions = []
         stored_operations = {key: json.loads(payload) for key, payload in self._db.execute(
             'SELECT key,payload FROM operations')}
@@ -373,7 +390,7 @@ class Journal:
         return json.loads(row[0])
 
     @classmethod
-    def peek(cls, path: Path):
+    def peek(cls, path: Path, *, include_candidates=False):
         """Locked RAM snapshot for preview; no SQLite recovery/writes on the source."""
         from sarex_loader.file_safety import read_snapshot
 
@@ -383,7 +400,7 @@ class Journal:
             with ExitStack() as stack:
                 storage = WindowsJournalStorage(local_path(path).absolute(), stack,
                                                 MAX_DB_BYTES, read_only=True)
-                return cls._peek_snapshot(storage.snapshot)
+                return cls._peek_snapshot(storage.snapshot, include_candidates=include_candidates)
 
         with directory_fd(path) as fd:
             if (stat.S_IMODE(os.fstat(fd).st_mode) != 0o700
@@ -396,13 +413,14 @@ class Journal:
                 obj._storage = None
                 obj._directory = fd
                 obj._check_files()
-                return cls._peek_snapshot(lambda name: read_snapshot(path / name, MAX_DB_BYTES)
-                                          if (path / name).exists() else b'')
+                return cls._peek_snapshot(
+                    lambda name: read_snapshot(path / name, MAX_DB_BYTES)
+                    if (path / name).exists() else b'', include_candidates=include_candidates)
             finally:
                 os.close(lock)
 
     @classmethod
-    def _peek_snapshot(cls, read):
+    def _peek_snapshot(cls, read, *, include_candidates=False):
         try:
             raw = read('journal.sqlite-journal')
         except FileNotFoundError:
@@ -419,7 +437,10 @@ class Journal:
             context = obj._db.execute("SELECT value FROM meta WHERE key='context'").fetchone()
             operations = {k: json.loads(v) for k, v in obj._db.execute(
                 'SELECT key,payload FROM operations')}
-            return (context[0] if context else None), operations, obj.checkpoints()
+            snapshot = (context[0] if context else None), operations, obj.checkpoints()
+            if include_candidates:
+                return (*snapshot, {k: list(obj.response_candidates(k)) for k in operations})
+            return snapshot
         finally:
             obj._db.close()
 

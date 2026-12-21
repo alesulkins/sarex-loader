@@ -12,8 +12,8 @@ from sarex_loader.safety import ValidationError
 
 CHUNK_BYTES = 1024 * 1024
 MAX_ENTRIES = 100_000
-MAX_PDF_BYTES = 256 * 1024**2
-MAX_TOTAL_BYTES = 8 * 1024**3
+MAX_PDF_BYTES = 512 * 1024**2
+MAX_TOTAL_BYTES = 32 * 1024**3
 # Darwin SDK sys/stat.h defines this bit; Python 3.12 does not expose its name.
 CLOUD_PLACEHOLDER_FLAG = getattr(stat, 'SF_DATALESS', 0x40000000 if sys.platform == 'darwin' else 0)
 
@@ -23,7 +23,7 @@ def identity(info):
 
 
 def scan_pdfs(root: Path, *, max_entries=MAX_ENTRIES, max_pdf_bytes=MAX_PDF_BYTES,
-              max_total_bytes=MAX_TOTAL_BYTES, metadata_only=False):
+              max_total_bytes=MAX_TOTAL_BYTES, metadata_only=False, filenames=None):
     """Yield metadata only. All entries are accounted for, including unsafe/non-PDF files.
 
     Subdirectories are reported, never traversed (the customer specification is flat).
@@ -43,7 +43,8 @@ def scan_pdfs(root: Path, *, max_entries=MAX_ENTRIES, max_pdf_bytes=MAX_PDF_BYTE
             if metadata_only:
                 yield from scan_metadata(root, max_entries, max_pdf_bytes)
             else:
-                yield from _windows_scan(root, max_entries, max_pdf_bytes, max_total_bytes)
+                yield from _windows_scan(root, max_entries, max_pdf_bytes, max_total_bytes,
+                                         filenames)
             return
         with directory_fd(root) as parent:
             directory_before = identity(os.fstat(parent))
@@ -51,6 +52,8 @@ def scan_pdfs(root: Path, *, max_entries=MAX_ENTRIES, max_pdf_bytes=MAX_PDF_BYTE
                 for count, entry in enumerate(entries, 1):
                     if count > max_entries:
                         raise ValidationError('Превышен лимит записей каталога PDF; план неполон.')
+                    if filenames is not None and entry.name not in filenames:
+                        continue
                     item = {'filename': entry.name, 'sha256': None, 'size': None,
                             'identity': None, 'reason': None}
                     if not safe_component(entry.name) or not entry.name.lower().endswith('.pdf'):
@@ -112,13 +115,15 @@ def scan_pdfs(root: Path, *, max_entries=MAX_ENTRIES, max_pdf_bytes=MAX_PDF_BYTE
         raise ValidationError('Не удалось безопасно обойти локальный каталог PDF.') from None
 
 
-def _windows_scan(root, max_entries, max_pdf_bytes, max_total_bytes):
+def _windows_scan(root, max_entries, max_pdf_bytes, max_total_bytes, filenames=None):
     from sarex_loader.api_models import ApiError
     from sarex_loader.multipart import MultipartPDF
     from sarex_loader.windows_files import scan_metadata
 
     total = 0
     for item in scan_metadata(root, max_entries, max_pdf_bytes):
+        if filenames is not None and item['filename'] not in filenames:
+            continue
         if item['reason'] is None:
             total += item['size']
             if total > max_total_bytes:

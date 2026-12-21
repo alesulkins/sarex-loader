@@ -1,6 +1,12 @@
 name: Windows and macOS validation
 on:
   workflow_dispatch:
+    inputs:
+      full_scale:
+        description: "Also run 3,000 synthetic PDFs per profile (can take over an hour)"
+        required: false
+        type: boolean
+        default: false
 env:
   PYTHONUTF8: "1"
   PYTHONIOENCODING: "utf-8"
@@ -13,7 +19,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.full_scale && 180 || 20 }}
     steps:
       - name: Initialize diagnostics before installation
         shell: bash
@@ -40,8 +46,10 @@ jobs:
               'tests/test_api_client.py', 'tests/test_https_transport.py',
               'tests/test_customer_portable.py', 'tests/test_delivery_manifest.py',
               'tests/test_production_batch.py', 'tests/test_number_separator.py',
-              'tests/test_production_quarantine.py',
-              'tests/test_folder_toggle.py', 'tests/test_preview_diagnostics.py'
+              'tests/test_production_quarantine.py', 'tests/test_sharepoint_preview.py',
+              'tests/test_optimized_sources.py', 'tests/production_scale_probe.py',
+              'tests/test_folder_toggle.py', 'tests/test_preview_diagnostics.py',
+              'tests/test_desktop.py'
             ]);
             const commit = await github.rest.repos.getCommit({...context.repo, ref: context.sha});
             const tree = await github.rest.git.getTree({
@@ -72,7 +80,18 @@ jobs:
           python-version: '3.13'
       - name: Install package and test dependency
         id: install
-        run: python -m pip install . pytest
+        run: python -m pip install ".[desktop]" pytest
+      - name: Desktop window and simulated workflows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -c "from PySide6.QtWidgets import QApplication"
+          python -m pytest -q tests/test_desktop.py --junitxml=validation-results/desktop.xml
+      - name: Native Windows Qt window and close protection
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && runner.os == 'Windows' }}
+        env:
+          QT_QPA_PLATFORM: windows
+        run: python -m pytest -q tests/test_desktop.py -k close_button --junitxml=validation-results/native-qt.xml
       - name: CLI without authentication
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash
@@ -98,6 +117,9 @@ jobs:
       - name: Optional month creation (synthetic HTTPS only)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python -m pytest -q tests/test_folder_toggle.py --junitxml=validation-results/folders.xml
+      - name: Native macOS trust store fallback (no network)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && runner.os == 'macOS' }}
+        run: python -m pytest -q tests/test_https_transport.py -k macos_falls_back --junitxml=validation-results/macos.xml
       - name: Native Windows guards (no skips allowed on Windows)
         if: ${{ !cancelled() && steps.install.outcome == 'success' && runner.os == 'Windows' }}
         run: python -m pytest -q tests/test_windows_native.py --junitxml=validation-results/windows.xml
@@ -113,6 +135,15 @@ jobs:
       - name: Isolate incomplete pre-PDF operations without replay (mock HTTPS)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python -m pytest -q tests/test_production_quarantine.py --junitxml=validation-results/quarantine.xml
+      - name: Application A, numeric IDs, partial CSV and file guards
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python -m pytest -q tests/test_sharepoint_preview.py tests/test_optimized_sources.py --junitxml=validation-results/registry.xml
+      - name: Both profiles with mixed text and numeric inspection IDs (mock HTTPS)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python -m pytest -q -s tests/production_scale_probe.py -k 20 --junitxml=validation-results/mixed.xml
+      - name: Optional 3,000 PDFs per profile with replay (mock HTTPS)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.full_scale }}
+        run: python -m pytest -q -s tests/production_scale_probe.py -k 3000 --junitxml=validation-results/scale.xml
       - name: Offline upload and duplicate replay
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python tools/mock_demo.py validation-results/offline-demo
@@ -159,6 +190,11 @@ jobs:
                   raise SystemExit('SQLite safety check failed')
           import xml.etree.ElementTree as ET
           for os_name in ('windows-latest', 'macos-15-intel'):
+              for name in ('mixed', 'scale') if ${{ inputs.full_scale && 'True' || 'False' }} else ('mixed',):
+                  mixed = ET.parse(root / f'validation-{os_name}/{name}.xml')
+                  if (len(mixed.findall('.//testcase')) != 2 or mixed.findall('.//skipped')
+                          or mixed.findall('.//failure') or mixed.findall('.//error')):
+                      raise SystemExit('Both SK and VK must pass the synthetic upload and replay')
               batch = ET.parse(root / f'validation-{os_name}/batch.xml')
               if (len(batch.findall('.//testcase')) < 38 or batch.findall('.//skipped')
                       or batch.findall('.//failure') or batch.findall('.//error')):
@@ -171,7 +207,12 @@ jobs:
               if (len(quarantine.findall('.//testcase')) < 34 or quarantine.findall('.//skipped')
                       or quarantine.findall('.//failure') or quarantine.findall('.//error')):
                   raise SystemExit('Unknown-operation isolation suite incomplete or failed')
-          report = ET.parse(root / 'validation-windows-latest/windows.xml')
-          if report.findall('.//skipped'):
-              raise SystemExit('Windows tests must not be skipped')
+              required = {'desktop': 24}
+              if os_name == 'windows-latest':
+                  required.update({'windows': 8, 'native-qt': 2})
+              for name, minimum in required.items():
+                  report = ET.parse(root / f'validation-{os_name}/{name}.xml')
+                  if (len(report.findall('.//testcase')) < minimum
+                          or any(report.findall('.//' + tag) for tag in ('skipped', 'failure', 'error'))):
+                      raise SystemExit(f'{os_name} {name} incomplete or failed')
           print('Windows/macOS synthetic behavior matches. Real upload is NOT certified.')

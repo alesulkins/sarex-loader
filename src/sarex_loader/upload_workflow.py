@@ -675,8 +675,11 @@ def _execute_batch(config, options, report, operations, journal, recover, docume
                 _verify_sources(config, report['registry'], report['matching']['files'],
                                 report['pdf_directory_identity'])
         transport = None
+        body = None
+        local_stage = 'CHECK_EXCEL'
         try:
             verify()
+            local_stage = None
             transport = SingleTestHTTPSTransport.for_batch(
                 journal, key, confirmed=True, url_only=recover, document_only=document_only,
                     acceptance=acceptance, customer_test=customer_test, production=production)
@@ -690,31 +693,36 @@ def _execute_batch(config, options, report, operations, journal, recover, docume
                 client.get_document_types()
             while not recover and checkpoint['state'] in PHASES:
                 phase = PHASES[checkpoint['state']]
+                local_stage = 'CHECK_EXCEL'
                 verify()
-                # Validate bytes before intent; stream the SAME file for upload_single.
-                with MultipartPDF(config.input_root, config.pdf_dir / item['filename'],
-                                  expected_sha256=item['pdf_sha256']) as body:
-                    journal.begin_request(key, phase)
-                    try:
-                        if phase == 'CREATE_BUNDLE':
-                            outcome = {'bundle_id': client.create_bundle(transport._config).id}
-                        elif phase == 'UPLOAD_SINGLE':
-                            client.upload_single(checkpoint['bundle_id'],
-                                                 item['file_key'], body)
-                            outcome = {}
-                        elif phase == 'UPLOAD_FINISH':
-                            client.upload_finish(checkpoint['bundle_id'])
-                            outcome = {}
-                        else:
-                            outcome = {'document_id': client.create_document(
-                                disk_id=TEST_DISK_ID, parent_id=item['resolved_folder_id'],
-                                name=item['filename'], bundle_id=checkpoint['bundle_id']).id}
-                            if not transport.response_diagnostic['bundle_link_confirmed']:
-                                outcome['document_created_only'] = True
-                        journal.confirm_request(key, **outcome)
-                    except BaseException:
-                        journal.unknown_request(key)
-                        raise
+                local_stage = 'CHECK_PDF'
+                if body is None:
+                    body = MultipartPDF(config.input_root, config.pdf_dir / item['filename'],
+                                        expected_sha256=item['pdf_sha256'], keep_open=True)
+                # The verified descriptor survives every phase. The upload stream also
+                # independently hashes all bytes while sending them.
+                body.verify_source()
+                local_stage = None
+                journal.begin_request(key, phase)
+                try:
+                    if phase == 'CREATE_BUNDLE':
+                        outcome = {'bundle_id': client.create_bundle(transport._config).id}
+                    elif phase == 'UPLOAD_SINGLE':
+                        client.upload_single(checkpoint['bundle_id'], item['file_key'], body)
+                        outcome = {}
+                    elif phase == 'UPLOAD_FINISH':
+                        client.upload_finish(checkpoint['bundle_id'])
+                        outcome = {}
+                    else:
+                        outcome = {'document_id': client.create_document(
+                            disk_id=TEST_DISK_ID, parent_id=item['resolved_folder_id'],
+                            name=item['filename'], bundle_id=checkpoint['bundle_id']).id}
+                        if not transport.response_diagnostic['bundle_link_confirmed']:
+                            outcome['document_created_only'] = True
+                    journal.confirm_request(key, **outcome)
+                except BaseException:
+                    journal.unknown_request(key)
+                    raise
                 checkpoint = journal.checkpoint(key)
             identifier = checkpoint['document_id'] or (known[0] if recover and known else None)
             client.get_document(identifier)
@@ -727,7 +735,9 @@ def _execute_batch(config, options, report, operations, journal, recover, docume
             result['urls'][key] = identifier
             result['already_confirmed' if state != 'PLANNED' else 'uploaded'] += 1
             if on_confirm is not None:
+                local_stage = 'EXCEL_SAVE'
                 on_confirm(key, identifier)
+                local_stage = None
             if acceptance:
                 result.setdefault('get_verified_documents', {})[key] = (
                     transport.response_diagnostic['verified_document'])
@@ -739,6 +749,13 @@ def _execute_batch(config, options, report, operations, journal, recover, docume
             if type(status) is not int or not 100 <= status <= 599:
                 status = None
             stage = diagnostic.get('stage') or checkpoint['phase'] or 'PREFLIGHT'
+            if production is not None and local_stage is not None:
+                # Do not attribute the previous HTTP response to a local error.
+                stage, status = local_stage, None
+                if (stage == 'CHECK_PDF' and isinstance(exc, ApiError)
+                        and exc.code == ApiErrorCode.INVALID_SOURCE
+                        and checkpoint['state'] != 'PLANNED'):
+                    result['interrupted_source_key'] = key
             result['errors'].append({'operation': key, 'code': str(exc),
                                      'filename': item['filename'], 'stage': stage,
                                      'http_status': status, 'state': checkpoint['state']})
@@ -746,17 +763,13 @@ def _execute_batch(config, options, report, operations, journal, recover, docume
                   f"код {exc}; HTTP {status if status is not None else 'не получен'}; "
                   f"состояние {checkpoint['state']}. Повтор POST не выполнялся.")
             if (production is not None and isinstance(exc, ApiError)
-                    and journal.checkpoint(key)['state'] == 'PLANNED'):
-                # A failed read/source check before any POST affects this PDF only.
-                # Once an intent exists, all uncertain states still stop the run.
+                    and checkpoint['state'] in {'PLANNED', 'ATTACHED', *BATCH_DOCUMENT_STATES}):
+                # Read failures before sending, or after a durably confirmed
+                # document creation, affect this PDF only.
                 continue
             result['stopped'] = True
-            break  # Even a GET failure stops this run; no subsequent resource mutation.
+            break  # Only the production coordinator can quarantine a durable partial intent.
+        finally:
+            if body is not None:
+                body.close()
     return result
-
-
-def run_acceptance_upload(*, output, confirmed=False, expected_plan=None):
-    """Separate pinned exercise using this module's common plan/POST/SQLite chain."""
-    from sarex_loader.acceptance_upload import run
-
-    return run(output=output, confirmed=confirmed, expected_plan=expected_plan)

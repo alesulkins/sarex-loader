@@ -53,17 +53,22 @@ def validate_filename_numbers(values: object) -> dict[str, str]:
     return dict(values)
 
 
-class NumberSuffixGuard:
-    """Veto truncated compound numbers without rejecting unrelated inspections.
+def supported_number(number, separator):
+    """Keep the original literal suffix rule and allow numeric compound IDs."""
+    return isinstance(number, str) and safe_component(number) and (
+        separator not in number or separator == '-' and re.fullmatch(
+            r'[0-9]+(?:-[0-9A-Za-zА-Яа-яЁё]+)+', number) is not None)
 
-    Normalization here can only block a match, never authorize one. Inspect the
-    bounded filename suffixes, not every registry row for every PDF.
-    """
+
+class NumberSuffixGuard:
+    """Resolve exact registered compound suffixes and veto truncated matches."""
 
     def __init__(self, numbers, separator):
         self.separator = validate_separator(separator)
-        self.conflicts = {self._key(n) for n in numbers
-                          if isinstance(n, str) and separator in n}
+        self.conflicts = defaultdict(set)
+        for number in numbers:
+            if isinstance(number, str) and separator in number:
+                self.conflicts[self._key(number)].add(number)
 
     def _key(self, number):
         prefix, found, suffix = number.rpartition(self.separator)
@@ -71,19 +76,58 @@ class NumberSuffixGuard:
             number = prefix + self.separator + suffix.lstrip(' ')
         return collision_key(number.lstrip(' '))
 
-    def matches(self, filename):
-        if not self.conflicts or not filename.lower().endswith('.pdf'):
-            return False
+    def _suffixes(self, filename):
+        if not safe_component(filename) or not filename.lower().endswith('.pdf'):
+            return
         stem = filename[:-4]
+        date_boundary = 10 if pdf_calendar_date(filename) else 0
         start = stem.find(self.separator)
         while start >= 0:
             suffix = stem[start + len(self.separator):]
             if self.separator not in suffix:
                 break
-            if self._key(suffix) in self.conflicts:
-                return True
+            # The ISO date prefix is metadata, never part of the inspection number.
+            if start >= date_boundary:
+                yield suffix
             start = stem.find(self.separator, start + 1)
-        return False
+
+    def matches(self, filename):
+        return any(self._key(suffix) in self.conflicts for suffix in self._suffixes(filename))
+
+    def resolve(self, filename, explicit=None):
+        """Return (number, conflict). Only an exact, registered compound grants a match."""
+        raw = extract_number(filename, self.separator)
+        suffixes = list(self._suffixes(filename))
+        registered = [(suffix, self.conflicts[self._key(suffix)]) for suffix in suffixes
+                      if self._key(suffix) in self.conflicts]
+        if registered:
+            if len(registered) == 1:
+                suffix, numbers = registered[0]
+                exact = suffix.lstrip(' ')
+                if (numbers == {exact} and supported_number(exact, self.separator)
+                        and explicit in (None, exact)):
+                    return exact, False
+            return explicit if explicit is not None else raw, True
+        if explicit is not None:
+            return explicit, not supported_number(explicit, self.separator) or (
+                self.separator in explicit)
+        # A numeric compound not present in the selected registry must not be
+        # silently shortened to another inspection's suffix.
+        conflict = self.separator == '-' and any(
+            supported_number(self._key(suffix), self.separator) for suffix in suffixes)
+        return raw, conflict
+
+    def possible_numbers(self, filename, explicit=None):
+        """For duplicate vetoes only, retain all plausible IDs of an unclear name."""
+        number, conflict = self.resolve(filename, explicit)
+        numbers = {number} if number is not None else set()
+        if conflict:
+            raw = extract_number(filename, self.separator)
+            if raw:
+                numbers.add(raw)
+            for suffix in self._suffixes(filename):
+                numbers.update(self.conflicts.get(self._key(suffix), ()))
+        return numbers
 
 
 class InspectionIndex:
@@ -204,10 +248,11 @@ def pdf_calendar_date(filename):
         return None
 
 
-def pdf_dates_may_match(first, second):
-    """An unknown/invalid date cannot exclude a potential remote duplicate."""
+def pdf_dates_may_match(first, second, *, excel_date=None):
+    """Check both the PDF and the selected Excel date for a possible duplicate."""
     left, right = pdf_calendar_date(first), pdf_calendar_date(second)
-    return left is None or right is None or left == right
+    return left is None or right is None or left == right or (
+        isinstance(excel_date, str) and left == excel_date[:10])
 
 
 def selected_candidates(index, group_id, filename):
@@ -239,11 +284,8 @@ def build_match_report(index: InspectionIndex, entries, kind: str, separator: st
     buckets = {name: defaultdict(list) for name in ('number', 'sha256', 'inode', 'unicode_name')}
     for entry in entries:
         extracted = extract_number(entry['filename'], separator)
-        number = (explicit[entry['filename']] if entry['filename'] in explicit
-                  else extracted)
+        number, conflict = guard.resolve(entry['filename'], explicit.get(entry['filename']))
         reason = entry['reason'] or (None if number is not None else 'SUFFIX_RULE_MISMATCH')
-        conflict = guard.matches(entry['filename']) or (
-            isinstance(number, str) and separator in number)
         if conflict:
             # Do not attach the partial suffix to a different Excel row or let
             # this file enter the NOT_FOUND local-movement plan.
@@ -266,8 +308,10 @@ def build_match_report(index: InspectionIndex, entries, kind: str, separator: st
             item['selected_candidate_ids'] = list(members)
         if entry['filename'] in explicit and not conflict:
             item['number_evidence'] = 'EXPLICIT_FILENAME_MAPPING'
-            item['extracted_number'] = extracted
-            if extracted != number and (kind, extracted) in index.by_key:
+            if separator not in number:
+                item['extracted_number'] = extracted
+            if (separator not in number and extracted != number
+                    and (kind, extracted) in index.by_key):
                 item['category'] = 'AMBIGUOUS'
                 item['reasons'].append('EXPLICIT_NUMBER_CONFLICT')
         file_id = len(files)

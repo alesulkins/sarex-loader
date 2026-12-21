@@ -88,7 +88,8 @@ def write_match_reports(output: Path, report: dict, input_roots: list[Path]) -> 
     _write_bundle(output, payloads, input_roots)
 
 
-def _write_bundle(output: Path, payloads: dict[str, bytes], input_roots: list[Path]) -> None:
+def _write_bundle(output: Path, payloads: dict[str, bytes], input_roots: list[Path],
+                  *, after_write=None) -> None:
     if not input_roots:
         raise ValidationError("Для записи отчётов нужны явные входные каталоги.")
     output = local_path(output).absolute()
@@ -103,7 +104,7 @@ def _write_bundle(output: Path, payloads: dict[str, bytes], input_roots: list[Pa
         if os.name == 'nt':
             from sarex_loader.windows_files import write_bundle
 
-            write_bundle(output, payloads)
+            write_bundle(output, payloads, after_write=after_write)
             return
         with directory_fd(output.parent) as parent:
             os.mkdir(output.name, mode=0o700, dir_fd=parent)  # Exclusive directory reservation.
@@ -116,6 +117,8 @@ def _write_bundle(output: Path, payloads: dict[str, bytes], input_roots: list[Pa
                         stream.write(data)
                         stream.flush()
                         os.fsync(stream.fileno())
+                    if after_write is not None:
+                        after_write(output / name, data)
                 os.fsync(fd)
             finally:
                 os.close(fd)

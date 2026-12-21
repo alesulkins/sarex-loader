@@ -34,7 +34,7 @@ def validate_plan(plan):
             or calendar_month(plan['name']) is None
             or calendar_month(plan['name']) != plan['month']
             or not isinstance(plan['full_path'], str) or not plan['full_path']):
-        raise ValidationError('Небезопасный план месячной папки или родитель вне корня.')
+        raise ValidationError('Небезопасный план папки месяца или родитель вне корня.')
 
 
 def operation_key(plan):
@@ -49,12 +49,15 @@ class FolderLedger(Journal):
     A candidate is retained in document_id even when validation or the following GET fails.
     """
 
-    def __init__(self, protected):
+    def __init__(self, protected, *, allow_isolation=False):
         super().__init__(journal_path(), protected)
         try:
             if not self._db.execute("SELECT 1 FROM meta WHERE key='context'").fetchone():
                 with self._transaction():
                     self._db.execute("INSERT INTO meta VALUES ('context', ?)", (CONTEXT,))
+            self.quarantined_keys = frozenset(
+                k for k, checkpoint in self.checkpoints().items()
+                if checkpoint['state'] == 'OUTCOME_UNKNOWN') if allow_isolation else frozenset()
             self.check_safe()
         except BaseException:
             self.close()
@@ -81,16 +84,32 @@ class FolderLedger(Journal):
                     or state in {'PLANNED', 'FORBIDDEN'} and identifier is not None):
                 raise ValidationError('Некорректное состояние создания папки.')
 
-    def check_safe(self):
+    def check_safe(self, *, active_key=None):
         self._verify_directory()
-        if any(c['state'] in {'IN_FLIGHT', 'OUTCOME_UNKNOWN'}
-               for c in self.checkpoints().values()):
+        if (active_key in self.quarantined_keys or any(
+                c['state'] in {'IN_FLIGHT', 'OUTCOME_UNKNOWN'}
+                and k not in self.quarantined_keys
+                and not (k == active_key and c['state'] == 'IN_FLIGHT')
+                for k, c in self.checkpoints().items())):
             raise ValidationError('OUTCOME_UNKNOWN: создание папок требует ручной сверки; '
                                   'новые операции запрещены.')
+
+    def isolate_failed_folder(self, key):
+        self._check_writable()
+        pending = {k for k, c in self.checkpoints().items()
+                   if c['state'] in {'IN_FLIGHT', 'OUTCOME_UNKNOWN'}}
+        if (pending - self.quarantined_keys != {key}
+                or self.checkpoint(key)['state'] != 'OUTCOME_UNKNOWN'
+                or operation_key(self.operation(key)) != key):
+            raise ValidationError('Нельзя подтвердить изоляцию создания папки.')
+        self.quarantined_keys = frozenset(pending)
+        self.check_safe()
 
     def reserve(self, plan):
         self.check_safe()
         key = operation_key(plan)
+        if key in self.quarantined_keys:
+            raise ValidationError('OUTCOME_UNKNOWN: повтор создания этой папки запрещён.')
         encoded = canonical(plan)
         if len(encoded) > 32768:
             raise ValidationError('Слишком большой план папки.')
@@ -117,6 +136,9 @@ class FolderLedger(Journal):
             raise ValidationError('Недопустимый кандидат создания папки.')
         with self._transaction():
             self._db.execute('UPDATE operations SET document_id=? WHERE key=?', (identifier, key))
+        if any(k != key and c['document_id'] == identifier
+               for k, c in self.checkpoints().items()):
+            raise ValidationError('ID папки уже принадлежит другой операции журнала.')
 
     def finish(self, key, state):
         checkpoint = self.checkpoint(key)

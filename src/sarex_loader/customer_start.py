@@ -10,18 +10,20 @@ from sarex_loader.user_settings import settings_configured, settings_path
 MENU = '''Sarex Loader
 1 — Проверить PDF СК (без загрузки)
 2 — Проверить PDF ВК (без загрузки)
-3 — Восстановить URL в Excel СК (с резервной копией)
-4 — Восстановить URL в Excel ВК (с резервной копией)
+3 — Восстановить URL в Excel СК (в копии книги)
+4 — Восстановить URL в Excel ВК (в копии книги)
 5 — Изменить логин и пароль
 6 — Справка
-7 — Подготовить тестовый PDF для 99-Тест (без отправки)
+7 — Подготовить два тестовых PDF для 99-Тест (без отправки)
+8 — Открыть папку отчёта
+9 — Собрать диагностику отчёта в ZIP
 0 — Выход
 Рабочая загрузка: -load sk/vk с подтверждением плана.
 Папки: -folders status / on / off. По умолчанию создание выключено.
 '''
 COMMANDS = {'1': ['-preview', 'sk'], '2': ['-preview', 'vk'],
             '3': ['-fill', 'sk'], '4': ['-fill', 'vk'], '5': ['-setup'], '6': ['-help'],
-            '7': ['-test-pdf']}
+            '7': ['-test-pdf'], '8': ['-open-report'], '9': ['-diagnostics']}
 
 
 def main(argv=None, *, ask=input):
@@ -37,7 +39,7 @@ def main(argv=None, *, ask=input):
                 if choice in COMMANDS:
                     argv = COMMANDS[choice]
                     break
-                print('Введите число от 0 до 7.')
+                print('Введите число от 0 до 9.')
         if argv in (['-preview'], ['-fill']):
             while True:
                 profile = ask('Реестр: 1 — СК, 2 — ВК: ').strip().casefold()

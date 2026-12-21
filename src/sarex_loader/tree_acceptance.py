@@ -5,6 +5,11 @@ POLICY = 'completed-recursive-root-residual-risk-v1'
 
 def operational_tree(index):
     """Fail closed for selective, interrupted, malformed or pagination-limited trees."""
+    return not getattr(index, 'cached_preview_only', False) and completed_tree(index)
+
+
+def completed_tree(index):
+    """Validate how the tree was observed, independently of when it was observed."""
     from sarex_loader.recursive_gateway import validate_observation
     from sarex_loader.safety import ValidationError
 
@@ -27,7 +32,10 @@ def operational_tree(index):
 
 
 def acceptance_summary(index):
-    return {'policy': POLICY, 'accepted_for_operational_checks': operational_tree(index),
+    complete = completed_tree(index)
+    return {'policy': POLICY, 'accepted_for_operational_checks':
+            complete and not getattr(index, 'cached_preview_only', False),
+            'accepted_for_preview_checks': complete,
             'absolute_completeness_proven': False,
             'basis': 'Принят остаточный риск завершённого рекурсивного обхода корня; '
                      'официальная гарантия полноты API отсутствует.'}

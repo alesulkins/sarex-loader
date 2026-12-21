@@ -15,7 +15,7 @@ from sarex_loader.gateway_models import (
 from sarex_loader.matching import (
     InspectionIndex,
     NumberSuffixGuard,
-    extract_number,
+    supported_number,
     validate_filename_numbers,
     validate_separator,
 )
@@ -75,29 +75,30 @@ class GatewaySearchIndex:
                 continue
             self.pdf_count += 1
             names[(parent_id, collision_key(document.name))].append(document.id)
-            number = (explicit[document.name] if document.name in explicit
-                      else extract_number(document.name, separator))
+            number, conflict = guard.resolve(document.name, explicit.get(document.name))
             if number is None:
                 self.invalid_pdf_count += 1
                 self.issues.append({'document_id': document.id, 'code': 'INVALID_FILENAME'})
                 continue
-            key = (kind, parent_id, number)
-            if key not in self._numbers:
-                self._numbers[key] = len(self.document_groups)
-                self.document_groups.append({
-                    'group_id': self._numbers[key], 'folder_id': parent_id,
-                    'document_ids': [], 'candidate_urls': [], 'ambiguous': False,
-                    'url_relationship_verified': False,
-                })
-            group_id = self._numbers[key]
-            group = self.document_groups[group_id]
-            if guard.matches(document.name) or separator in number:
-                group['ambiguous'] = True
+            if conflict:
                 self.issues.append({'document_id': document.id,
                                     'code': 'NUMBER_SEPARATOR_CONFLICT'})
-            group['document_ids'].append(document.id)
-            group['candidate_urls'].append(f'https://lk.sarex.io/documentations/{document.id}')
-            normalized_numbers[(parent_id, collision_key(number))].append(group_id)
+            possible_numbers = guard.possible_numbers(document.name, explicit.get(document.name))
+            for possible in sorted(possible_numbers):
+                key = (kind, parent_id, possible)
+                if key not in self._numbers:
+                    self._numbers[key] = len(self.document_groups)
+                    self.document_groups.append({
+                        'group_id': self._numbers[key], 'folder_id': parent_id,
+                        'document_ids': [], 'candidate_urls': [], 'ambiguous': False,
+                        'url_relationship_verified': False,
+                    })
+                group_id = self._numbers[key]
+                group = self.document_groups[group_id]
+                group['ambiguous'] |= conflict
+                group['document_ids'].append(document.id)
+                group['candidate_urls'].append(f'https://lk.sarex.io/documentations/{document.id}')
+                normalized_numbers[(parent_id, collision_key(possible))].append(group_id)
         collisions = {identifier for ids in names.values() if len(ids) > 1 for identifier in ids}
         for ids in normalized_numbers.values():
             if len(ids) > 1:
@@ -181,7 +182,8 @@ def import_gateway_candidates(config) -> dict:
         if candidate['existing_url']:
             row['status'] = 'EXISTING_URL'
         elif (isinstance(candidate['number'], str)
-              and config.filename_separator in candidate['number']):
+              and config.filename_separator in candidate['number']
+              and not supported_number(candidate['number'], config.filename_separator)):
             row['status'] = 'INVALID_REGISTRY_DATA'
             row['reason'] = 'NUMBER_SEPARATOR_CONFLICT'
         elif candidate['reasons'] or config.inspection_type in inspections.blocked_types:

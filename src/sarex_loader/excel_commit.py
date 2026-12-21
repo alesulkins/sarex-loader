@@ -36,7 +36,8 @@ def _new_file(path, data):
         os.fsync(stream.fileno())
 
 
-def commit_urls(path, snapshot, updates, *, backup_dir, approved_document_ids=None):
+def commit_urls(path, snapshot, updates, *, backup_dir, approved_document_ids=None,
+                selected_sheet=None, profile=None):
     """Commit to exactly the supplied workbook; the snapshot also permits safe retry.
 
     If replacement succeeded but receipt creation failed, retrying with the SAME
@@ -50,7 +51,8 @@ def commit_urls(path, snapshot, updates, *, backup_dir, approved_document_ids=No
     limit = max(len(snapshot) * 2, 1024 * 1024)
     before_sha = _sha(snapshot)
     result = make_url_copy(
-        snapshot, before_sha, updates, approved_document_ids=approved_document_ids
+        snapshot, before_sha, updates, approved_document_ids=approved_document_ids,
+        **({'selected_sheet': selected_sheet, 'profile': profile} if selected_sheet else {})
     )
     if not updates:
         result = snapshot  # Zero URLs must not even reserialize the ZIP container.

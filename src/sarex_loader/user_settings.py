@@ -219,13 +219,13 @@ def folder_setting(action, *, path=None):
     if action not in {'on', 'off', 'status'}:
         raise ValidationError('Используйте -folders on, -folders off или -folders status.')
     if action == 'status' and not settings_configured(path):
-        print('Создание месячных папок: выключено (по умолчанию).')
+        print('Создание папок месяцев: выключено (по умолчанию).')
         return
     settings = require_settings(path)
     if action != 'status':
         settings = replace(settings, allow_folder_creation=action == 'on')
         save_settings(settings, path)
-    print('Создание месячных папок: ' + ('включено.' if settings.allow_folder_creation
+    print('Создание папок месяцев: ' + ('включено.' if settings.allow_folder_creation
                                        else 'выключено.'))
     if settings.allow_folder_creation:
         print('Только при -load sk/vk и отдельном подтверждении списка. '

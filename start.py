@@ -18,7 +18,7 @@ def source_hash(root):
     return digest.hexdigest()
 
 
-def prepare(root):
+def prepare(root, *, desktop=False):
     environment = root / '.venv'
     python = environment / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     marker = environment / '.sarex-installed'
@@ -29,10 +29,13 @@ def prepare(root):
     if created:
         print('Подготовка локального окружения Python…', flush=True)
         subprocess.run([sys.executable, '-m', 'venv', str(environment)], check=True)  # noqa: S603
-    if created or not marker.is_file() or marker.read_text(encoding='ascii').strip() != expected:
+    installed = marker.read_text(encoding='ascii').strip() if marker.is_file() else ''
+    if desktop:
+        expected += '+desktop'
+    if created or installed not in ({expected} if desktop else {expected, expected + '+desktop'}):
         print('Установка программы и зависимостей. При первом запуске нужен интернет…', flush=True)
         subprocess.run([str(python), '-m', 'pip', '--disable-pip-version-check',  # noqa: S603
-                        'install', str(root)], check=True)
+                        'install', str(root) + ('[desktop]' if desktop else '')], check=True)
         marker.write_text(expected + '\n', encoding='ascii')
     return python
 
@@ -48,11 +51,16 @@ def main(argv=None):
         return 2
     try:
         root = Path(__file__).resolve().parent
-        python = prepare(root)
+        args = list(sys.argv[1:] if argv is None else argv)
+        if not args:
+            args = ['-gui']
+        python = prepare(root, desktop=args in (['-gui'], ['--gui']))
+        if args == ['-menu']:
+            args = []
         environment = dict(os.environ)
         environment['SAREX_ACCOUNT_FILE'] = str(root / 'account.toml')
         return subprocess.run([str(python), '-m', 'sarex_loader.customer_start',  # noqa: S603
-                               *(sys.argv[1:] if argv is None else argv)],
+                               *args],
                               env=environment, check=False).returncode
     except (OSError, subprocess.SubprocessError, UnicodeError):
         print('Не удалось подготовить программу. Проверьте Python, доступ к папке и интернет; '

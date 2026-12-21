@@ -6,7 +6,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from sarex_loader import folder_ledger as ledger_module
 from sarex_loader import production_folders as folders
@@ -19,6 +19,7 @@ from sarex_loader.cli import main
 from sarex_loader.folder_ledger import FolderLedger, operation_key, validate_plan
 from sarex_loader.folder_resolver import FolderResolver
 from sarex_loader.folder_transport import FolderHTTPSTransport
+from sarex_loader.production_upload import fresh_children as actual_fresh_children
 from sarex_loader.read_only_policy import DOCUMENTATION_BASE
 from sarex_loader.recovery_config import parse_recovery_config
 from sarex_loader.recursive_gateway import PROFILE_ROOTS
@@ -83,17 +84,19 @@ def example(tmp_path, monkeypatch, request):
     def login():
         yield lambda: BearerToken('SYNTHETIC-TOKEN')
     monkeypatch.setattr(folders, 'gateway_login', login)
+    monkeypatch.setattr(production_upload, 'check_pdf_permission',
+                        lambda settings, root: 'PDF_TYPE_ALLOWED')
     monkeypatch.setattr(production_upload, 'fresh_children', lambda *args: tree.children[502])
     def preview(name):
         return run_full_preview(config, {profile: [pdf]}, tmp_path / (name + '-preview'),
                                 flat=True, plan_moves=True, tree_index=tree)
-    def run(name, enabled=True, answer='да', mutate=None):
+    def run(name, enabled=True, answer='да', mutate=None, before_write=None):
         report = preview(name)
         if mutate:
             mutate(report)
         return production_upload.run(config, tree, report, pdf, excel, tmp_path / name,
                                      UserSettings('synthetic', 'synthetic', enabled),
-                                     ask=lambda _: answer)
+                                     ask=lambda _: answer, before_write=before_write)
     created = {'id': 900001, 'name': '2026-11', 'is_folder': True, 'disk_id': TEST_DISK_ID,
                'path': '.'.join(map(str, [*path[:-1], 900001]))}
     return SimpleNamespace(run=run, preview=preview, tree=tree, config=config, pdf=pdf,
@@ -147,9 +150,32 @@ def test_creation_get_verified_and_repeat_no_post(example, https_mock, monkeypat
 
 @pytest.mark.parametrize('enabled,answer,status', [(False, 'да', None), (True, 'нет', 'DECLINED')])
 def test_default_off_and_decline_never_send(example, https_mock, enabled, answer, status):
-    result = example.run('off', enabled=enabled, answer=answer)
+    result = example.run('off', enabled=enabled, answer=answer,
+                         before_write=lambda: pytest.fail('Cache invalidated without consent'))
     assert result['folders'] == [] if status is None else result['folders'][0]['status'] == status
     assert not https_mock.sockets
+
+
+def test_approved_month_invalidates_cache_before_post(example, https_mock):
+    e = example
+    observations = []
+    https_mock.responses = [wire(e.nodes[0]), wire(e.nodes[-2]), wire(e.created), wire(e.created)]
+    result = e.run('cache', before_write=lambda: observations.append(len(posts(https_mock))))
+    assert result['folders'][0]['status'] == 'CREATED'
+    assert observations == [0] and len(posts(https_mock)) == 1
+
+
+def test_missing_month_is_not_created_for_document_in_neighbouring_month(example, https_mock):
+    e = example
+    existing = {'id': 900002, 'name': '2026-11-05-Другой скан-123.pdf',
+                'is_folder': False, 'path': e.nodes[-1]['path'] + '.900002'}
+    add_response(e.tree, json.dumps({'documents': [existing]}).encode(), 1024**2)
+    report = e.preview('duplicate-month')
+    file, = report['files']
+    assert file['remote_document_ids'] == [existing['id']]
+    assert 'DOCUMENT_EXISTS_OTHER_INTENT_OR_FOLDER' in file['reasons']
+    result = e.run('duplicate-skip')
+    assert not result['folders'] and not result['uploaded'] and not https_mock.sockets
 
 
 @pytest.mark.parametrize('reason', ['DATE_MISMATCH', 'DUPLICATE_SHA256', 'ROUTE_NOT_CONFIGURED',
@@ -172,7 +198,7 @@ def test_403_is_recorded_and_later_explicit_retry_possible(example, https_mock):
 
 
 @pytest.mark.parametrize('failure', ['invalid_response', 'verify_403', 'server_500', 'ancestor_id'])
-def test_unknown_stops_and_is_not_bypassed_by_off(example, https_mock, failure):
+def test_unknown_folder_isolated_and_not_bypassed_by_off(example, https_mock, failure):
     e = example
     https_mock.responses = [wire(e.nodes[0]), wire(e.nodes[-2])]
     if failure == 'invalid_response':
@@ -185,9 +211,10 @@ def test_unknown_stops_and_is_not_bypassed_by_off(example, https_mock, failure):
     else:
         https_mock.responses += [wire({}, status=500)]
     result = e.run('unknown')
-    assert result['stopped'] and result['folders'][0]['status'] == 'OUTCOME_UNKNOWN'
-    with pytest.raises(ValidationError, match='OUTCOME_UNKNOWN'):
-        e.run('retry', enabled=False)
+    assert not result['stopped'] and result['folders'][0]['status'] == 'OUTCOME_UNKNOWN'
+    repeated = e.run('retry', enabled=False)
+    assert repeated['files'][0]['status'] == 'FOLDER_OUTCOME_UNKNOWN'
+    assert not repeated['uploaded'] and repeated['quarantined_folders']
     assert len(posts(https_mock)) == 1
 
 
@@ -352,3 +379,313 @@ def test_existing_pdf_upload_precedes_month_creation(example, https_mock, monkey
     sent = posts(https_mock)
     assert len(sent) == 5
     assert json.loads(sent[-1].split(b'\r\n\r\n')[1])['is_folder'] is True
+
+
+def new_month_upload_responses(e, document):
+    root, parent, old_month = e.nodes[0], e.nodes[-2], e.nodes[-1]
+    return [
+        wire(root), wire(parent), wire({'documents': [parent, old_month]}),
+        wire(e.created), wire(e.created),
+        wire({'documents': [parent, old_month, e.created]}),
+        wire({'documents': [e.created]}), wire({'documents': [e.created]}),
+        wire(e.created), wire(root),
+        wire({'types': [{'name': 'pdf', 'fields': [{'key': 'pdf', 'file': True,
+                                                 'can_be_uploaded_by_user': True}]}]}),
+        wire({'id': 'synthetic-new-month-bundle', 'document_id': None,
+              'upload_status': 'created'}),
+        wire(body=b''), wire({'id': 'synthetic-new-month-bundle', 'upload_status': 'uploaded'}),
+        wire(document), wire(document),
+    ]
+
+
+@pytest.mark.parametrize('bad_observation,already_exists', [
+    (False, False), (True, False), (False, True)])
+def test_combined_month_and_pdf_use_confirmed_gateway_id(
+        example, https_mock, monkeypatch, tmp_path, bad_observation, already_exists):
+    e = example
+    from sarex_loader.audit import audit_preview_registry
+    from sarex_loader.load_plan import read_plan
+
+    profile = e.config.registries[0].inspection_type
+    sheet = f'Реестр {"СК" if profile == "sk" else "ВК"}'
+    book = load_workbook(e.excel)
+    book.active.title = sheet
+    book.save(e.excel)
+    book.close()
+    report = run_full_preview(
+        e.config, {profile: [e.pdf]}, tmp_path / 'combined-preview', flat=True,
+        tree_index=e.tree,
+        preview_registry=audit_preview_registry(e.config.registries[0], sheet))
+    name, = [f['filename'] for f in report['files']]
+    doc = {'id': 900002, 'name': name, 'is_folder': False, 'type': 'pdf',
+           'disk_id': TEST_DISK_ID, 'path': e.created['path'] + '.900002', 'bundles': None}
+    monkeypatch.setattr(production_upload, 'fresh_children', actual_fresh_children)
+    monkeypatch.setattr(production_upload, 'gateway_login', folders.gateway_login)
+    responses = new_month_upload_responses(e, doc)
+    if bad_observation:
+        # Documentations confirmed creation, but Gateway does not yet list the month.
+        responses = responses[:5] + [wire({'documents': [e.nodes[-2], e.nodes[-1]]})]
+    if already_exists:
+        # Another user created the exact planned month during plan review.
+        responses = [wire(e.nodes[0]), wire(e.nodes[-2]),
+                     wire({'documents': [e.nodes[-2], e.nodes[-1], e.created]}),
+                     wire(e.created)] + responses[5:]
+    https_mock.responses = responses
+    plan_path = tmp_path / 'ПЛАН.md'
+    result = production_upload.run(
+        e.config, e.tree, report, e.pdf, e.excel, tmp_path / 'combined-result',
+        UserSettings('synthetic', 'synthetic', True), ask=lambda _: 'да',
+        visible_plan=plan_path, create_and_load=True)
+    assert result['folders'][0]['status'] == ('ALREADY_EXISTS' if already_exists else 'CREATED')
+    assert not https_mock.responses
+    saved = read_plan(plan_path.with_suffix('.json'), profile)
+    assert saved['entries'][name]['folder_id'] is None
+    assert saved['entries'][name]['folder_name'] == '2026-11'
+    book = load_workbook(e.excel)
+    try:
+        if bad_observation:
+            assert result['stopped'] and not result['uploaded'] and len(posts(https_mock)) == 1
+            assert book.active['F2'].value is None
+        else:
+            assert result['uploaded'] == result['urls_written'] == 1
+            assert len(posts(https_mock)) == (4 if already_exists else 5)
+            assert book.active['F2'].value.endswith('/900002')
+    finally:
+        book.close()
+    if not bad_observation:
+        with production_upload.Journal(production_scope.journal_path(), [e.pdf.parent]) as journal:
+            key, = journal.checkpoints()
+            assert journal.operation(key)['resolved_folder_id'] == e.created['id']
+    else:
+        # A later fresh observation sees the durably confirmed month. Resume
+        # binds its unchanged name/parent to the stored folder ID without a new POST.
+        add_response(e.tree, json.dumps({'documents': [e.created]}).encode(),
+                     1024**2, queried_folder=e.created['id'])
+        e.tree.observation['queried_at'][str(e.created['id'])] = '2026-11-05T12:00:00+00:00'
+        refreshed = run_full_preview(
+            e.config, {profile: [e.pdf]}, tmp_path / 'created-resume-preview',
+            flat=True, tree_index=e.tree,
+            preview_registry=audit_preview_registry(e.config.registries[0], sheet))
+        https_mock.responses = new_month_upload_responses(e, doc)[7:]
+        resumed = production_upload.run(
+            e.config, e.tree, refreshed, e.pdf, e.excel, tmp_path / 'created-resume-result',
+            UserSettings('synthetic', 'synthetic', True), ask=lambda _: 'да',
+            resume_plan=saved, create_and_load=True)
+        assert resumed['uploaded'] == resumed['urls_written'] == 1
+        assert not resumed['folders'] and len(posts(https_mock)) == 5
+        assert not https_mock.responses
+
+
+@pytest.mark.parametrize('approve_folder', [True, False])
+def test_saved_dry_run_month_requires_separate_creation_consent(
+        example, https_mock, tmp_path, monkeypatch, approve_folder):
+    from sarex_loader import customer_launcher, profile_workflow
+    from sarex_loader.load_plan import read_plan
+
+    e = example
+    profile = e.config.registries[0].inspection_type
+    sheet = f'Реестр {"СК" if profile == "sk" else "ВК"}'
+    book = load_workbook(e.excel)
+    book.active.title = sheet
+    book.save(e.excel)
+    book.close()
+    results = tmp_path / 'reports'
+    monkeypatch.setattr(profile_workflow, 'profile_config', lambda *args: e.config)
+    monkeypatch.setattr(profile_workflow, '_profile_tree', lambda *args, **kwargs: (e.tree, None))
+    monkeypatch.setattr(customer_launcher, 'require_settings', lambda: UserSettings(
+        'synthetic', 'synthetic', True, results_dir=results))
+    monkeypatch.setattr(customer_launcher, 'collect_inputs', lambda *args: {
+        'excel': str(e.excel), 'pdf': str(e.pdf), 'preview_sheet': sheet,
+        'root_url': f'https://lk.sarex.io/documentations/{e.root}'})
+    monkeypatch.setattr('builtins.input', lambda _: 'да')
+    original = e.excel.read_bytes()
+    assert customer_launcher.main(['-load', profile, '--dry-run', '--create-and-load']) == 0
+    assert not https_mock.sockets and e.excel.read_bytes() == original
+    report, = results.iterdir()
+    saved = report / 'ПРОБНЫЙ_ПЛАН.json'
+    plan = read_plan(saved, profile)
+    name, = plan['entries']
+    assert plan['create_and_load'] and plan['entries'][name]['folder_id'] is None
+    assert plan['entries'][name]['folder_name'] == '2026-11'
+    doc = {'id': 900002, 'name': name, 'is_folder': False, 'type': 'pdf',
+           'disk_id': TEST_DISK_ID, 'path': e.created['path'] + '.900002', 'bundles': None}
+    monkeypatch.setattr(production_upload, 'fresh_children', actual_fresh_children)
+    monkeypatch.setattr(production_upload, 'gateway_login', folders.gateway_login)
+    https_mock.responses = new_month_upload_responses(e, doc) if approve_folder else []
+    prompts = []
+
+    def confirm(prompt):
+        prompts.append(prompt)
+        return 'да' if len(prompts) == 1 or approve_folder else 'нет'
+
+    monkeypatch.setattr('builtins.input', confirm)
+    assert customer_launcher.main(['-load', profile, '--resume-plan', str(saved)]) == 0
+    assert len(prompts) == 2
+    assert prompts[0].startswith('Разрешить этот план')
+    assert prompts[1].startswith('Создать отсутствующие папки')
+    assert len(posts(https_mock)) == (5 if approve_folder else 0)
+    assert not https_mock.responses
+    book = load_workbook(e.excel)
+    try:
+        assert book.active['F2'].value == (
+            'https://lk.sarex.io/documentations/900002' if approve_folder else None)
+    finally:
+        book.close()
+
+
+def test_resume_unknown_folder_preserves_candidate_and_uploads_independent_pdf(
+        example, https_mock, tmp_path, monkeypatch):
+    e = example
+    from sarex_loader.audit import audit_preview_registry
+    from sarex_loader.load_plan import read_plan
+
+    profile = e.config.registries[0].inspection_type
+    sheet = f'Реестр {"СК" if profile == "sk" else "ВК"}'
+    book = load_workbook(e.excel)
+    book.active.title = sheet
+    book.active.append([2, datetime(2026, 10, 5), 'Офис', 'Компания', '124', None])
+    book.save(e.excel)
+    book.close()
+    existing_name = '2026-10-05-Синтетика-124.pdf'
+    (e.pdf / existing_name).write_bytes(synthetic_pdf_bytes(INDEPENDENT_OPERATION_ID))
+    doc = {'id': 900004, 'name': existing_name, 'is_folder': False, 'type': 'pdf',
+           'disk_id': TEST_DISK_ID, 'path': e.nodes[-1]['path'] + '.900004', 'bundles': None}
+
+    def preview(label):
+        return run_full_preview(
+            e.config, {profile: [e.pdf]}, tmp_path / label, flat=True, tree_index=e.tree,
+            preview_registry=audit_preview_registry(e.config.registries[0], sheet))
+
+    monkeypatch.setattr(production_upload, 'fresh_children', actual_fresh_children)
+    monkeypatch.setattr(production_upload, 'gateway_login', folders.gateway_login)
+    settings = UserSettings('synthetic', 'synthetic', True)
+    https_mock.responses = [
+        wire(e.nodes[0]), wire(e.nodes[-2]),
+        wire({'documents': [e.nodes[-2], e.nodes[-1]]}), wire(e.created),
+        wire({}, status=403),
+        wire({'documents': [e.nodes[-1]]}), wire(e.nodes[-1]), wire(e.nodes[0]),
+        wire({'types': [{'name': 'pdf', 'fields': [{'key': 'pdf', 'file': True,
+                                                 'can_be_uploaded_by_user': True}]}]}),
+        wire({'id': 'synthetic-independent-bundle', 'document_id': None,
+              'upload_status': 'created'}),
+        wire(body=b''), wire({'id': 'synthetic-independent-bundle', 'upload_status': 'uploaded'}),
+        wire(doc), wire(doc)]
+    plan_path = tmp_path / 'ПЛАН.md'
+    first = production_upload.run(
+        e.config, e.tree, preview('unknown-preview'), e.pdf, e.excel,
+        tmp_path / 'unknown-result', settings, ask=lambda _: 'да',
+        visible_plan=plan_path, create_and_load=True)
+    assert not first['stopped'] and first['uploaded'] == 1 and len(posts(https_mock)) == 5
+    assert first['folders'][0]['status'] == 'OUTCOME_UNKNOWN'
+    with FolderLedger([e.pdf.parent], allow_isolation=True) as ledger:
+        key, = ledger.quarantined_keys
+        checkpoint = ledger.checkpoint(key)
+        assert checkpoint['document_id'] == e.created['id']
+    # Even though the new month is now visible in Gateway, its uncertain intent
+    # stays isolated and cannot authorize a PDF POST.
+    add_response(e.tree, json.dumps({'documents': [e.created]}).encode(),
+                 1024**2, queried_folder=e.created['id'])
+    add_response(e.tree, json.dumps({'documents': [doc]}).encode(), 1024**2)
+    e.tree.observation['queried_at'][str(e.created['id'])] = '2026-11-05T12:00:00+00:00'
+    saved = read_plan(plan_path.with_suffix('.json'), profile)
+    https_mock.responses = []
+    resumed = production_upload.run(
+        e.config, e.tree, preview('resume-preview'), e.pdf, e.excel, tmp_path / 'resume-result',
+        settings, ask=lambda _: 'да', resume_plan=saved, create_and_load=True)
+    assert resumed['uploaded'] == resumed['urls_written'] == 0
+    assert not resumed['folders'] and len(resumed['quarantined_folders']) == 1
+    assert len(posts(https_mock)) == 5 and not https_mock.responses
+    with FolderLedger([e.pdf.parent], allow_isolation=True) as ledger:
+        assert ledger.checkpoint(key) == checkpoint
+    book = load_workbook(e.excel)
+    try:
+        assert book.active['F2'].value is None
+        assert book.active['F3'].value.endswith('/900004')
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize('outcome,expected,exit_code', [
+    ('FORBIDDEN', 'COMPLETED_WITH_ERRORS', 3),
+    ('SKIPPED', 'COMPLETED_WITH_ERRORS', 3),
+    ('DECLINED', 'CANCELLED', 0),
+    ('OUTCOME_UNKNOWN', 'COMPLETED_WITH_ERRORS', 3),
+    ('CREATED', 'COMPLETED', 0),
+])
+def test_folder_outcomes_match_cli_summary_state_and_archive(
+        example, https_mock, tmp_path, monkeypatch, outcome, expected, exit_code):
+    import csv
+    from zipfile import ZipFile
+
+    from sarex_loader import customer_launcher, profile_workflow
+    from sarex_loader.batch_state import STATE
+    from sarex_loader.customer_reports import RUN_LABELS
+
+    e = example
+    profile = e.config.registries[0].inspection_type
+    results = tmp_path / 'reports'
+    monkeypatch.setattr(profile_workflow, 'profile_config', lambda *args: e.config)
+    monkeypatch.setattr(profile_workflow, '_profile_tree', lambda *args, **kwargs: (e.tree, None))
+    monkeypatch.setattr(customer_launcher, 'require_settings', lambda: UserSettings(
+        'synthetic', 'synthetic', True, results_dir=results))
+    monkeypatch.setattr(customer_launcher, 'collect_inputs', lambda *args: {
+        'excel': str(e.excel), 'pdf': str(e.pdf),
+        'root_url': f'https://lk.sarex.io/documentations/{e.root}'})
+    monkeypatch.setattr('builtins.input', lambda _: 'нет' if outcome == 'DECLINED' else 'да')
+    preflight = [wire(e.nodes[0]), wire(e.nodes[-2])]
+    https_mock.responses = {
+        'SKIPPED': [wire({}, status=403)], 'DECLINED': [],
+        'FORBIDDEN': [*preflight, wire({}, status=403)],
+        'OUTCOME_UNKNOWN': [*preflight, wire({}, status=500)],
+        'CREATED': [*preflight, wire(e.created), wire(e.created)],
+    }[outcome]
+    before = e.excel.read_bytes()
+    assert customer_launcher.main(['-load', profile]) == exit_code
+    assert not https_mock.responses and e.excel.read_bytes() == before
+    assert len(posts(https_mock)) == int(outcome not in {'DECLINED', 'SKIPPED'})
+    root, = results.iterdir()
+    state = json.loads((root / STATE).read_text('utf-8'))
+    assert state['status'] == expected
+    assert 'Статус запуска: ' + RUN_LABELS[expected] in (root / 'ИТОГИ.md').read_text('utf-8')
+    with ZipFile(root / 'технические-данные.zip') as archive:
+        name, = [n for n in archive.namelist() if n.endswith('/upload-result.json')]
+        result = json.loads(archive.read(name))
+    assert result['run_status'] == expected and result['pdf_totals'] == state['pdf_totals']
+    assert result['pdf_totals']['failed'] == int(exit_code == 3)
+    assert result['pdf_totals']['declined'] == int(outcome == 'DECLINED')
+    with (root / 'pdf_upload_preview.csv').open(encoding='utf-8-sig', newline='') as stream:
+        row, = csv.DictReader(stream, delimiter=';')
+    if outcome != 'CREATED':
+        assert row['Код статуса'] == 'FOLDER_' + outcome
+    assert row['Запись URL'] == 'Не записан'
+
+
+def test_changed_pdf_cannot_authorize_its_month_or_block_a_different_one(example, https_mock):
+    e = example
+    book = load_workbook(e.excel)
+    book.active.append([2, datetime(2026, 12, 5), 'Офис', 'Компания', '124', None])
+    book.save(e.excel)
+    book.close()
+    (e.pdf / '2026-12-05-Синтетика-124.pdf').write_bytes(
+        synthetic_pdf_bytes(INDEPENDENT_OPERATION_ID))
+    december = e.created | {'id': 900002, 'name': '2026-12',
+                            'path': e.created['path'].rsplit('.', 1)[0] + '.900002'}
+    https_mock.responses = [wire(e.nodes[0]), wire(e.nodes[-2]), wire(december), wire(december)]
+
+    def change_november():
+        (e.pdf / '2026-11-05-Синтетика-123.pdf').write_bytes(b'changed')
+
+    result = e.run('two-months', before_write=change_november)
+    assert result['run_status'] == 'COMPLETED_WITH_ERRORS'
+    assert [o['status'] for o in result['folders']] == ['SKIPPED', 'CREATED']
+    assert len(posts(https_mock)) == 1 and not https_mock.responses
+    assert json.loads(posts(https_mock)[0].split(b'\r\n\r\n')[1])['name'] == '2026-12'
+
+
+def test_no_month_post_after_type_permission_denied(example, monkeypatch, https_mock):
+    monkeypatch.setattr(production_upload, 'check_pdf_permission',
+                        lambda settings, root: 'PDF_TYPE_DENIED')
+    result = example.run('denied')
+    assert result['run_status'] == 'COMPLETED_WITH_ERRORS'
+    assert not result['folders'] and not result['uploaded'] and not https_mock.sockets
+    assert 'PDF_TYPE_DENIED' in result['files'][0]['reasons']

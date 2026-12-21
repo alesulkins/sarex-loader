@@ -54,6 +54,7 @@ def test_customer_archive_preserves_commands_and_dependencies(tmp_path, platform
     assert {'customer_launcher', 'customer_start', 'customer_test', 'customer_test_scope',
             'acceptance_upload', 'production_upload', 'upload_preview', 'recovery',
             'folder_creation', 'monthly_folders', 'journal', 'windows_journal',
+            'load_plan', 'read_progress', 'batch_state', 'report_commands',
             'windows_files', 'multipart', 'recursive_gateway'} <= modules
     assert modules.isdisjoint(BUILDER.DEVELOPER_MODULES)
     all_modules = {path.stem for path in (ROOT / 'src/sarex_loader').glob('*.py')}

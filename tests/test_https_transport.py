@@ -559,6 +559,24 @@ def test_ca_environment_and_caller_trust_store_do_not_override_transport(https_m
     assert https_mock.tls[0][0].cert_store_stats()['x509_ca'] > 0
 
 
+def test_macos_falls_back_to_system_bundle_when_python_has_no_ca(tmp_path, monkeypatch):
+    import sys
+
+    if sys.platform != 'darwin':
+        pytest.skip('Native macOS system certificate bundle')
+    paths = ssl.get_default_verify_paths()._replace(
+        openssl_cafile=str(tmp_path / 'missing.pem'), openssl_capath=str(tmp_path / 'missing'))
+    monkeypatch.setattr(ssl, 'get_default_verify_paths', lambda: paths)
+    bad = tmp_path / 'override.pem'
+    bad.write_text('invalid certificate', encoding='ascii')
+    monkeypatch.setenv('SSL_CERT_FILE', str(bad))
+    monkeypatch.setenv('SSL_CERT_DIR', str(tmp_path))
+    ctx = _tls_context()
+    assert ctx.cert_store_stats()['x509_ca'] > 0
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
+
+
 def test_non_json_content_type_and_invalid_chunked_stream_fail_closed(https_mock):
     for response in [wire(headers=[('Content-Type', 'text/html')], body=b'<html>bad</html>'),
                      wire(headers=[('Content-Type', 'application/json'),

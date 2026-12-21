@@ -9,6 +9,8 @@ else
     echo 'Не найден Python. Установите Python 3.11 или новее с python.org и повторите запуск.'
     sarex_exit=2
 fi
-printf '\nНажмите Enter для закрытия окна…'
-read -r sarex_answer
+if [ "$sarex_exit" -ne 0 ]; then
+    printf '\nНажмите Enter для закрытия окна…'
+    read -r sarex_answer
+fi
 exit "$sarex_exit"

@@ -9,6 +9,7 @@ from sarex_loader.api_transport import BearerToken, JsonBody, PostRequest
 from sarex_loader.folder_ledger import FolderLedger, operation_key, validate_plan
 from sarex_loader.https_transport import ReadOnlyHTTPSTransport, checked_request_headers
 from sarex_loader.read_only_policy import DOCUMENTATION_BASE, ReadOnlyPolicy
+from sarex_loader.safety import ValidationError
 
 
 class _Replay:
@@ -47,13 +48,14 @@ class FolderHTTPSTransport(ReadOnlyHTTPSTransport):
         return self
 
     def authorize(self, method, url):
-        self.ledger._verify_directory()
+        try:
+            self.ledger.check_safe(active_key=self.key)
+        except ValidationError:
+            raise ApiError(ApiErrorCode.ACCESS_DENIED) from None
         if (method != 'POST' or url != DOCUMENTATION_BASE + '/v1/documents'
                 or self.used or self.ledger.operation(self.key) != self.plan
                 or self.ledger.checkpoint(self.key)['state'] != 'IN_FLIGHT'
-                or self.ledger.checkpoint(self.key)['document_id'] is not None
-                or any(k != self.key and c['state'] in {'IN_FLIGHT', 'OUTCOME_UNKNOWN'}
-                       for k, c in self.ledger.checkpoints().items())):
+                or self.ledger.checkpoint(self.key)['document_id'] is not None):
             raise ApiError(ApiErrorCode.ACCESS_DENIED)
         return 'api.sarex.io', '/documentations/api/v1/documents', False
 

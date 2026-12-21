@@ -5,8 +5,10 @@ import json
 import os
 import stat
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 
+from sarex_loader.console import printable_console_text
 from sarex_loader.file_safety import directory_fd
 from sarex_loader.folder_resolver import safe_component
 from sarex_loader.monthly_folders import filename_date_check
@@ -15,6 +17,49 @@ from sarex_loader.reports import _write_bundle
 from sarex_loader.safety import ValidationError
 
 DESTINATION = 'не найдено'
+
+
+def choose_moves(files, proposed, ask):
+    """Narrow the verified move plan. Selection alone never authorizes a rename."""
+    eligible = {f['local_path']: f for f in files
+                if f.get('pdf_sha256') and f['status'] not in {
+                    'PDF_CONTENT_ERROR', 'UPLOAD_SKIPPED', 'OUTCOME_UNKNOWN_QUARANTINED'}}
+    verified = {m['source']: m for m in move_plan(eligible.values())}
+    choices = [m for m in proposed if verified.get(m['source']) == m]
+    from sarex_loader import interaction
+
+    if choices and (channel := interaction.current.get()) is not None:
+        selected = channel.ask('moves', choices) or set()
+        for item in choices:
+            eligible[item['source']]['move_selected'] = item['source'] in selected
+        return [item for item in choices if item['source'] in selected]
+    chosen = []
+    with redirect_stdout(sys.__stdout__):
+        for start in range(0, len(choices), 25):
+            page = dict(enumerate(choices[start:start + 25], start + 1))
+            print('Номер отсутствует в Excel. Переместить в «не найдено» после '
+                  'подтверждения плана?')
+            for number, item in page.items():
+                print(f"{number}. " + printable_console_text(item['filename']))
+            while True:
+                answer = ask('Номера через запятую, «все» на этой странице '
+                             'или Enter — оставить на месте: ').strip().casefold()
+                if answer in ('', 'нет'):
+                    selected = set()
+                elif answer in ('все', 'всё') or (answer == 'да' and len(page) == 1):
+                    selected = set(page)
+                else:
+                    parts = answer.replace(',', ' ').split()
+                    if not parts or not set(parts) <= {str(i) for i in page}:
+                        print('Укажите только номера из показанного списка.')
+                        continue
+                    selected = {int(p) for p in parts}
+                break
+            for number, item in page.items():
+                eligible[item['source']]['move_selected'] = number in selected
+                if number in selected:
+                    chosen.append(item)
+    return chosen
 
 
 def move_plan(files):
@@ -137,7 +182,12 @@ def execute_moves(plans, output, *, protected=()):
     _write_bundle(output, {'move-plan.json': json.dumps(plans, ensure_ascii=False,
                                                       indent=2).encode()}, list(protected))
     results = []
+    from sarex_loader import interaction
+
     for number, plan in enumerate(plans, 1):
+        if interaction.stopping():
+            break
+        interaction.progress('Перемещение в «не найдено»', number - 1, len(plans))
         status, reason = 'MOVED', plan['reason']
         try:
             move_one(plan)

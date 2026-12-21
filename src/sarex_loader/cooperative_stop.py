@@ -6,6 +6,11 @@ from contextlib import contextmanager
 
 @contextmanager
 def stop_after_file():
+    from sarex_loader import interaction
+
+    if interaction.current.get() is not None:
+        yield interaction.stopping
+        return
     requested = False
 
     def request_stop(_signum, _frame):

@@ -146,6 +146,12 @@ def _tls_context() -> ssl.SSLContext:
     defaults = ssl.get_default_verify_paths()
     cafile = defaults.openssl_cafile if Path(defaults.openssl_cafile).is_file() else None
     capath = defaults.openssl_capath if Path(defaults.openssl_capath).is_dir() else None
+    if sys.platform == 'darwin' and cafile is None and capath is None:
+        # A fresh python.org installation may have no OpenSSL trust store yet.
+        # Only the OS bundle is an alternative, never an environment-provided path.
+        system_ca = Path('/etc/ssl/cert.pem')
+        if system_ca.is_file():
+            cafile = str(system_ca)
     if cafile is not None or capath is not None:
         context.load_verify_locations(cafile=cafile, capath=capath)
     elif not context.cert_store_stats()['x509_ca']:
@@ -297,7 +303,10 @@ class SarexClient:
         try:
             self._exchange('POST', route, body, json_response=False)
         finally:
-            body.close()
+            if isinstance(body, MultipartPDF):
+                body.finish_stream()
+            else:
+                body.close()
 
     def upload_finish(self, bundle_id: str) -> Bundle:
         value = self._exchange('POST', f'/v1/bundles/{path_id(bundle_id)}/upload_finish')
@@ -331,7 +340,7 @@ class SarexClient:
         from sarex_loader.folder_resolver import calendar_month
 
         if not valid_id(parent_id) or not safe_component(name) or calendar_month(name) is None:
-            raise ValidationError('Нужны точный родитель и проверенное название месячной папки.')
+            raise ValidationError('Нужны точный родитель и проверенное название папки месяца.')
         value = self._exchange('POST', '/v1/documents', JsonBody({
             'disk_id': path_id(disk_id), 'parent_id': parent_id, 'name': name, 'is_folder': True}))
         try:
