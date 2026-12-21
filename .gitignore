@@ -80,3 +80,8 @@ __pycache__/
 !/tests/test_optimized_sources.py
 !/tests/production_scale_probe.py
 !/tests/test_desktop.py
+!/tests/gui-demo.zip
+!/tests/gui-demo.bat
+!/tests/gui-demo.command
+!/tests/gui_demo.py
+!/tests/test_gui_demo.py

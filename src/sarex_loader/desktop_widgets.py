@@ -152,6 +152,7 @@ def path_row(layout, hint, pattern=None):
     path = PathEdit(hint, pattern)
     row.addWidget(path, 1)
     browse = button('Выбрать…', path.browse)
+    path.browse_button = browse
     browse.setAccessibleName(hint)
     row.addWidget(browse)
     layout.addLayout(row)
