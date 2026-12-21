@@ -6,6 +6,7 @@ Use -k 20 for a short rehearsal of the same probe.
 
 import hashlib
 import io
+import os
 import ssl
 import sys
 from collections import Counter
@@ -83,10 +84,22 @@ def test_production_batch_scale(sample, https_mock, tmp_path, monkeypatch, count
     https_mock.responses = [r for doc in sorted(documents, key=lambda d: d['name'])
                             for r in responses(sample, doc)]
     calls = Counter()
+    # Windows also uses MultipartPDF during the initial locked scan. POSIX scans
+    # through a directory fd. Both must open exactly one upload stream per PDF.
+    scans, streams = Counter(), Counter()
+    original_init = MultipartPDF.__init__
+
+    def checked_pdf(self, root, path, **kwargs):
+        original_init(self, root, path, **kwargs)
+        if kwargs.get('keep_open'):
+            streams[path.name, kwargs.get('expected_sha256')] += 1
+        else:
+            scans[path.name, self.sha256] += 1
+
+    monkeypatch.setattr(MultipartPDF, '__init__', checked_pdf)
     for module, attribute, label in (
         (flow, 'read_snapshot', 'excel_snapshot_reads'),
         (scope, 'fingerprint', 'scope_fingerprints'),
-        (MultipartPDF, '__init__', 'multipart_full_checks'),
         (Journal, 'checkpoints', 'full_checkpoint_reads'),
         (Journal, 'unfinished_states', 'unsafe_state_queries'),
         (Journal, 'identifier_used', 'duplicate_identifier_queries'),
@@ -119,7 +132,10 @@ def test_production_batch_scale(sample, https_mock, tmp_path, monkeypatch, count
     assert post_count(https_mock) == 4 * count
     assert urls(excel) == [f"https://lk.sarex.io/documentations/{d['id']}" for d in documents]
     assert len(report['receipts']) == 1 and report['receipts'][0]['disk_verified']
-    assert calls['multipart_full_checks'] == count
+    expected = Counter(before.items())
+    assert streams == expected
+    assert scans == (expected if os.name == 'nt' else Counter())
+    calls.update(multipart_full_checks=streams.total(), initial_locked_scans=scans.total())
     with Journal(scope.journal_path(), [pdf.parent]) as journal:
         checkpoints = journal.checkpoints()
         assert len(checkpoints) == count
@@ -136,6 +152,7 @@ def test_production_batch_scale(sample, https_mock, tmp_path, monkeypatch, count
     assert report['uploaded'] == report['urls_written'] == 0
     assert not report['errors'] and not report['stopped']
     assert not https_mock.responses and post_count(https_mock) == 4 * count
+    assert streams == expected
     assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in pdf.iterdir()} == before
     assert urls(excel) == [f"https://lk.sarex.io/documentations/{d['id']}" for d in documents]
     print(f'SCALE {profile} repeat={repeat:.2f}s post=0; ALL CONFIRMED', flush=True)

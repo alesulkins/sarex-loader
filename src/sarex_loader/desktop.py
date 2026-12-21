@@ -126,6 +126,7 @@ class Window(QMainWindow):
             self.account()
             self.form = Inputs(self, mode)
             layout.addWidget(self.form, 1)
+            self.form.fit_controls()
         elif mode == 'settings':
             self.form = Preferences(self)
             layout.addWidget(self.form, 1)

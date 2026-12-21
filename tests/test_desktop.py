@@ -118,7 +118,20 @@ def test_forms_profiles_and_safe_settings(window, excel):
     window.resize(850, 580)
     window.navigate('preview')
     QApplication.processEvents()
+    assert window.scroll.horizontalScrollBar().maximum() == 0, {
+        type(w).__name__ + '/' + w.objectName(): w.minimumSizeHint().width()
+        for w in window.form.findChildren(desktop.QWidget) if w.isVisible()
+        and w.minimumSizeHint().width() > 270}
+
+
+def test_preview_with_wide_system_font(window):
+    window.resize(850, 580)
+    window.setStyleSheet('QWidget {font-size: 19px;}')
+    window.navigate('preview')
+    window.form.creation.click()
+    QApplication.processEvents()
     assert window.scroll.horizontalScrollBar().maximum() == 0
+    assert window.form.create.isVisible()
 
 
 def test_review_single_selection_and_filter(window):

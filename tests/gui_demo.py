@@ -14,6 +14,7 @@ if __name__ == '__main__':
 from sarex_loader import desktop, profile_workflow
 from sarex_loader.desktop_backend import root_url
 from sarex_loader.desktop_dialogs import Decision
+from sarex_loader.desktop_forms import fit_check
 from sarex_loader.desktop_widgets import button
 from sarex_loader.folder_resolver import FolderResolver, safe_component
 from sarex_loader.production_folders import prepare_plans
@@ -104,6 +105,8 @@ class Demo(desktop.Window):
             self.form.creation.setToolTip('Настройка действует до закрытия учебного окна.')
             self.form.create.setText('Запланировать загрузку после создания месяца '
                                      '(только расчёт)')
+            fit_check(self.form.creation)
+            fit_check(self.form.create)
 
     def launch(self, task):
         key = task.get('profile')

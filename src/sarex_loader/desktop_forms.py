@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QButtonGroup, QCheckBox, QComboBox, QLineEdit, QWidget
+from PySide6.QtWidgets import QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QLineEdit, QWidget
 
 from sarex_loader import desktop_backend as backend
 from sarex_loader.config import checked_path, local_path
@@ -21,6 +21,28 @@ from sarex_loader.user_settings import (
 PROFILES = {'sk': 'СК   ·   Строительный контроль', 'vk': 'ВК   ·   Входной контроль'}
 
 
+def fit_row(row, available=510):
+    """Keep the form usable at the minimum window width with wide system fonts."""
+    for i in range(row.count()):
+        if widget := row.itemAt(i).widget():
+            widget.ensurePolished()
+    if row.minimumSize().width() > available:
+        row.setDirection(QBoxLayout.TopToBottom)
+
+
+def fit_check(box):
+    box.ensurePolished()
+    metrics = box.fontMetrics()
+    lines = ['']
+    for word in box.text().split():
+        candidate = (lines[-1] + ' ' + word).strip()
+        if lines[-1] and metrics.horizontalAdvance(candidate) > 455:
+            lines.append(word)
+        else:
+            lines[-1] = candidate
+    box.setText('\n'.join(lines))
+
+
 class Profiles(QWidget):
     changed = Signal(str)
 
@@ -30,6 +52,7 @@ class Profiles(QWidget):
         layout = box(self, horizontal=True)
         for key, text in PROFILES.items():
             item = button(text, lambda _=False, k=key: self.changed.emit(k), 'segment')
+            item.setToolTip(text)
             item.setCheckable(True)
             item.setChecked(value == key)
             group.addButton(item)
@@ -100,6 +123,7 @@ class Inputs(QWidget):
             cache_row.addStretch()
             cache_row.addWidget(self.resume)
             layout.addLayout(cache_row)
+            self.cache_row = cache_row
         if mode in ('preview', 'upload'):
             self.creation = QCheckBox('Разрешить создание папок месяцев при загрузке')
             self.creation.setChecked(window.months)
@@ -145,8 +169,24 @@ class Inputs(QWidget):
         actions.addWidget(self.submit)
         layout.addSpacing(2)
         layout.addLayout(actions)
+        self.actions = actions
         layout.addStretch()
         self.change_profile(window.profile)
+
+    def fit_controls(self):
+        # Measure after parenting so the controls inherit the actual window font.
+        row = self.profiles.layout()
+        fit_row(row, 450)
+        if row.minimumSize().width() > 450:
+            for i in range(row.count()):
+                item = row.itemAt(i).widget()
+                item.setText(item.text().split()[0])
+            row.setDirection(QBoxLayout.LeftToRight)
+        if self.mode == 'preview':
+            fit_row(self.cache_row)
+        fit_row(self.actions)
+        for check in self.findChildren(QCheckBox):
+            fit_check(check)
 
     def toggle_folders(self, enabled):
         # Same persistent switch as -folders. Never infer consent to execute a plan.
