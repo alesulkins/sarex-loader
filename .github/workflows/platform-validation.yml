@@ -92,7 +92,7 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && runner.os == 'Windows' }}
         env:
           QT_QPA_PLATFORM: windows
-        run: python -m pytest -q tests/test_desktop.py -k "close_button or forms_profiles_and_safe_settings" --junitxml=validation-results/native-qt.xml
+        run: python -m pytest -q tests/test_desktop.py -k "close_button or forms_profiles_and_safe_settings or routes_with_wide_system_font" --junitxml=validation-results/native-qt.xml
       - name: Both profiles with mixed text and numeric inspection IDs (mock HTTPS)
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python -m pytest -q -s tests/production_scale_probe.py -k 20 --junitxml=validation-results/mixed.xml
@@ -218,7 +218,7 @@ jobs:
                   raise SystemExit('Unknown-operation isolation suite incomplete or failed')
               required = {'desktop': 27}
               if os_name == 'windows-latest':
-                  required.update({'windows': 8, 'native-qt': 3})
+                  required.update({'windows': 8, 'native-qt': 4})
               for name, minimum in required.items():
                   report = ET.parse(root / f'validation-{os_name}/{name}.xml')
                   if (len(report.findall('.//testcase')) < minimum

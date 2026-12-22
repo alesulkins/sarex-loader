@@ -134,6 +134,21 @@ def test_preview_with_wide_system_font(window):
     assert window.form.create.isVisible()
 
 
+def test_routes_with_wide_system_font(window, https_mock):
+    window.resize(850, 580)
+    window.setStyleSheet('QWidget {font-size: 19px;}')
+    window.navigate('routes')
+    QApplication.processEvents()
+    assert window.scroll.horizontalScrollBar().maximum() == 0
+    https_mock.responses = list(_route_responses('sk'))
+    window.form.refresh.click()
+    wait(window)
+    QApplication.processEvents()
+    assert window.scroll.horizontalScrollBar().maximum() == 0
+    assert window.form.edit.isVisible()
+    assert len(window.form.profiles.findChildren(QPushButton)) == 2
+
+
 def test_review_single_selection_and_filter(window):
     rows = [{'PDF': 'Файл', 'Строка': str(i)} for i in range(3)]
     grid = Grid(rows, ['PDF', 'Строка'], groups=['Файл'] * 3, disabled=[2])

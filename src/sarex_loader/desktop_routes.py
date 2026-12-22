@@ -127,9 +127,9 @@ class Routes(QWidget):
         self.refresh = button('Обновить дерево', lambda: self.start(True), glyph='refresh')
         self.refresh.setToolTip('Прочитать актуальные папки из Sarex и сравнить со снимком')
         top.addWidget(self.refresh)
-        profiles = Profiles(window.profile)
-        profiles.changed.connect(self.change_profile)
-        layout.addWidget(profiles)
+        self.profiles = Profiles(window.profile)
+        self.profiles.changed.connect(self.change_profile)
+        layout.addWidget(self.profiles)
 
         inputs = card(layout, pad=15, gap=9)
         self.excel = path_row(inputs, 'Реестр Excel · необязательно', 'Excel (*.xlsx)')
@@ -140,6 +140,7 @@ class Routes(QWidget):
         fields.addWidget(self.sheet, 1)
         self.cached = button('Открыть снимок', lambda: self.start(False), glyph='folder')
         fields.addWidget(self.cached)
+        self.rows_to_fit = [(top, 510), (fields, 475)]
         self.excel.setText(self.draft.get('excel', ''))
         self.excel.chosen.connect(self.load_sheets)
         self.excel.textEdited.connect(self.invalidate)
@@ -188,12 +189,17 @@ class Routes(QWidget):
         controls.addWidget(self.remove)
         self.edit = button('Выбрать папку', self.edit_selected, 'primary')
         controls.addWidget(self.edit)
-        fit_row(controls)
+        self.rows_to_fit.extend([(info, 475), (bar, 510), (controls, 510)])
         self.search.textChanged.connect(self.populate)
         self.filter.currentIndexChanged.connect(self.populate)
         self.table.itemSelectionChanged.connect(self.select)
         self.table.cellDoubleClicked.connect(self.edit_selected)
         self.populate()
+
+    def fit_controls(self):
+        self.profiles.fit_controls(510)
+        for row, available in self.rows_to_fit:
+            fit_row(row, available)
 
     def change_profile(self, key):
         self.window.profile = key

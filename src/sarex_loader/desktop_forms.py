@@ -58,6 +58,15 @@ class Profiles(QWidget):
             group.addButton(item)
             layout.addWidget(item, 1)
 
+    def fit_controls(self, available=450):
+        row = self.layout()
+        fit_row(row, available)
+        if row.minimumSize().width() > available:
+            for i in range(row.count()):
+                item = row.itemAt(i).widget()
+                item.setText(item.text().split()[0])
+            row.setDirection(QBoxLayout.LeftToRight)
+
 
 def page_title(layout, title, subtitle=''):
     layout.addWidget(label(title, 'heading'))
@@ -175,13 +184,7 @@ class Inputs(QWidget):
 
     def fit_controls(self):
         # Measure after parenting so the controls inherit the actual window font.
-        row = self.profiles.layout()
-        fit_row(row, 450)
-        if row.minimumSize().width() > 450:
-            for i in range(row.count()):
-                item = row.itemAt(i).widget()
-                item.setText(item.text().split()[0])
-            row.setDirection(QBoxLayout.LeftToRight)
+        self.profiles.fit_controls()
         if self.mode == 'preview':
             fit_row(self.cache_row)
         fit_row(self.actions)

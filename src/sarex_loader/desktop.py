@@ -138,6 +138,7 @@ class Window(QMainWindow):
             self.account()
             self.form = Routes(self, catalog)
             layout.addWidget(self.form, 1)
+            self.form.fit_controls()
         else:
             self.results(layout)
 
@@ -147,6 +148,7 @@ class Window(QMainWindow):
         profiles = Profiles(self.profile)
         profiles.changed.connect(self.switch_profile)
         body.addWidget(profiles)
+        profiles.fit_controls()
         body.addWidget(label('Сохранённый план', 'field'))
         plan = path_row(body, 'Выберите ПЛАН.json или ПРОБНЫЙ_ПЛАН.json', 'План (*.json)')
         body.addWidget(button('Проверить план для загрузки',
