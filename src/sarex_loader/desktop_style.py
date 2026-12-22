@@ -12,6 +12,8 @@ GLYPHS = {
     'fill': 'M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2 '
             'M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2',
     'history': 'M3 11a9 9 0 1 1 2 7 M3 5v6h6 M12 7v5l3 2',
+    'routes': 'M7 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M7 6h9a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h9 '
+              'M17 18a2.5 2.5 0 1 1 5 0 2.5 2.5 0 1 1-5 0',
     'reports': 'M3 4v16h18 M8 15v-4 M13 15V5 M18 15V8',
     'settings': 'M3 7h3m5 0h10 M3 17h10m5 0h3 M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 '
                 'M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0',
@@ -84,7 +86,7 @@ QPushButton#primary {background:#284F5C; color:white; border:1px solid #284F5C;
 QPushButton#primary:hover {background:#21383F;}
 QPushButton#primary:pressed {background:#1E201F;}
 QPushButton#nav {text-align:left; color:#FFFFFF; background:transparent;
-                  padding:12px 12px; border:1px solid transparent; font-size:14px;}
+                  padding:9px 12px; border:1px solid transparent; font-size:14px;}
 QPushButton#nav:hover {background:#284F5C;}
 QPushButton#nav:checked {background:#E4E6E3; color:#21383F; font-weight:650;}
 QPushButton#segment {border-radius:9px; font-weight:550; padding:11px 8px; color:#284F5C;}

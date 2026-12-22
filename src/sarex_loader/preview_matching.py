@@ -56,6 +56,7 @@ def dictionary_confirmation(row):
     route = row.get('discovered_route') or {}
     return (row.get('match_level') == 'NUMBER_DATE'
             and route.get('mode') == 'operator'
+            and not route.get('pair_only')
             and not row.get('filename_route_checks'))
 
 

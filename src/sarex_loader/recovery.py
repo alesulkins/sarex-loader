@@ -129,6 +129,8 @@ def _routing_context(config, kind, record):
     context = (kind, record['office'], record['contractor'], record['month'])
     rules = (config.routes or {}).get(kind)
     if rules and rules.discovered and (proposal := rules.discovered.get(rules.record_key(record))):
+        if proposal.get('error'):
+            return (*context, proposal['error'])
         return (*context, tuple(proposal['components']))
     return context
 

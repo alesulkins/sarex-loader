@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import date
 
 from sarex_loader.folder_resolver import MONTHS, calendar_month, collision_key
+from sarex_loader.pdf_route_guard import ROOTS
 
 
 def month_number(value):
@@ -60,6 +61,18 @@ def infer_month_name(children, month, *, parent_id=None, parent_path=()):
     if existing:
         return {'status': 'MONTH_ALREADY_EXISTS', 'name': existing[0].name,
                 'folder_id': existing[0].id}
+    # First month in a verified SK/VK branch. Unknown calendar-like names
+    # (including a year without a month) still require manual inspection.
+    if (not known and parent_path and parent_path[-1] == parent_id
+            and ROOTS.intersection(parent_path[:-1])
+            and not any(re.search(r'\d{4}|^\d+[.]', name)
+                        or set(re.findall(r'[а-яё]+', name.casefold())) & set(MONTHS)
+                        for name in unknown)):
+        if any(collision_key(d.name) == collision_key(month) for d in children):
+            return {'status': 'MONTH_NAME_COLLISION', 'name': None}
+        return {'status': 'MONTH_NAME_INFERRED', 'name': month, 'format': 'iso',
+                'last_month_name': 'Папок месяцев ещё нет', 'last_month_id': None,
+                'anchors_checked': 0, 'unparsed_names': unknown}
     # User-confirmed policy: one unambiguous anchor is sufficient. Calendar distance,
     # duplicate checks and inconsistent multiple-anchor rejection remain unchanged.
     if not known or len({style for _, _, style, _ in known}) != 1:

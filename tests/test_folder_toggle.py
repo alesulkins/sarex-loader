@@ -398,10 +398,10 @@ def new_month_upload_responses(e, document):
     ]
 
 
-@pytest.mark.parametrize('bad_observation,already_exists', [
-    (False, False), (True, False), (False, True)])
+@pytest.mark.parametrize('bad_observation,already_exists,first_month', [
+    (False, False, False), (True, False, False), (False, True, False), (False, False, True)])
 def test_combined_month_and_pdf_use_confirmed_gateway_id(
-        example, https_mock, monkeypatch, tmp_path, bad_observation, already_exists):
+        example, https_mock, monkeypatch, tmp_path, bad_observation, already_exists, first_month):
     e = example
     from sarex_loader.audit import audit_preview_registry
     from sarex_loader.load_plan import read_plan
@@ -412,6 +412,15 @@ def test_combined_month_and_pdf_use_confirmed_gateway_id(
     book.active.title = sheet
     book.save(e.excel)
     book.close()
+    if first_month:
+        # A new contractor with an existing inspections folder and no calendar yet.
+        original = e.tree
+        e.tree = FolderResolver()
+        raw = json.dumps({'documents': e.nodes[:-1]}).encode()
+        for node in e.nodes[:-1]:
+            add_response(e.tree, raw, 1024**2, queried_folder=node['id'])
+        e.tree.observation = {**original.observation, 'queried_at': {
+            str(i): original.observation['queried_at'][str(i)] for i in e.tree.queried_folders}}
     report = run_full_preview(
         e.config, {profile: [e.pdf]}, tmp_path / 'combined-preview', flat=True,
         tree_index=e.tree,
@@ -422,6 +431,10 @@ def test_combined_month_and_pdf_use_confirmed_gateway_id(
     monkeypatch.setattr(production_upload, 'fresh_children', actual_fresh_children)
     monkeypatch.setattr(production_upload, 'gateway_login', folders.gateway_login)
     responses = new_month_upload_responses(e, doc)
+    if first_month:
+        assert report['files'][0]['naming']['anchors_checked'] == 0
+        responses[2] = wire({'documents': [e.nodes[-2]]})
+        responses[5] = wire({'documents': [e.nodes[-2], e.created]})
     if bad_observation:
         # Documentations confirmed creation, but Gateway does not yet list the month.
         responses = responses[:5] + [wire({'documents': [e.nodes[-2], e.nodes[-1]]})]
@@ -689,3 +702,20 @@ def test_no_month_post_after_type_permission_denied(example, monkeypatch, https_
     assert result['run_status'] == 'COMPLETED_WITH_ERRORS'
     assert not result['folders'] and not result['uploaded'] and not https_mock.sockets
     assert 'PDF_TYPE_DENIED' in result['files'][0]['reasons']
+
+
+def test_first_month_rejects_collisions_and_unknown_calendar_labels(example):
+    from sarex_loader.monthly_folders import infer_month_name
+
+    parent = example.tree.documents[502]
+    context = dict(parent_id=parent.id, parent_path=parent.path_ids)
+    assert infer_month_name([], '2026-11', **context)['name'] == '2026-11'
+    for label in ('Ноябрь', '2026-9', '17. Октябрь', '0.Январь-июнь 2025'):
+        item = SimpleNamespace(is_folder=True, name=label)
+        result = infer_month_name([item], '2026-11', **context)
+        assert result['status'] == 'MONTH_NAMING_AMBIGUOUS'
+    occupied = SimpleNamespace(is_folder=False, name='2026-11')
+    result = infer_month_name([occupied], '2026-11', **context)
+    assert result['status'] == 'MONTH_NAME_COLLISION'
+    assert infer_month_name([], '2026-11', parent_id=example.root,
+                            parent_path=[example.root])['name'] is None

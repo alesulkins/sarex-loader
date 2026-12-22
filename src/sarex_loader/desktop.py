@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from sarex_loader import report_commands
 from sarex_loader.desktop_dialogs import decide
 from sarex_loader.desktop_forms import Inputs, Preferences, Profiles, page_title
+from sarex_loader.desktop_routes import Routes
 from sarex_loader.desktop_style import apply_style, icon
 from sarex_loader.desktop_widgets import Grid, Selector, box, button, card, details, label, path_row
 from sarex_loader.desktop_worker import Worker
@@ -28,9 +29,10 @@ from sarex_loader.user_settings import load_settings, settings_configured
 
 NAV = {'preview': 'Проверка PDF', 'upload': 'Загрузка в Sarex',
        'fill': 'Восстановить ссылки', 'history': 'Продолжить работу',
-       'reports': 'Отчёты', 'settings': 'Настройки'}
+       'routes': 'Маршруты', 'reports': 'Отчёты', 'settings': 'Настройки'}
 ACTIONS = {'preview': 'Проверка PDF', 'trial': 'Пробный план', 'fill': 'Восстановление ссылок',
            'load': 'Рабочая загрузка', 'batches': 'Поиск прерванных партий',
+           'routes': 'Проверка маршрутов',
            'report': 'Чтение отчёта', 'diagnostics': 'Подготовка диагностики'}
 
 
@@ -69,7 +71,7 @@ class Window(QMainWindow):
         self.links = {}
         for key, text in NAV.items():
             if key in ('preview', 'history'):
-                layout.addSpacing(25)
+                layout.addSpacing(13)
                 title = 'РАБОТА С РЕЕСТРОМ' if key == 'preview' else 'ИНСТРУМЕНТЫ'
                 layout.addWidget(label('   ' + title, 'group', False))
                 layout.addSpacing(6)
@@ -115,7 +117,7 @@ class Window(QMainWindow):
             layout.addWidget(label(notice, 'info'))
         return layout
 
-    def navigate(self, mode, notice=None):
+    def navigate(self, mode, notice=None, *, catalog=None):
         if self.worker:
             return
         if mode == 'settings' and self.mode != 'settings':
@@ -132,6 +134,10 @@ class Window(QMainWindow):
             layout.addWidget(self.form, 1)
         elif mode == 'history':
             self.history(layout)
+        elif mode == 'routes':
+            self.account()
+            self.form = Routes(self, catalog)
+            layout.addWidget(self.form, 1)
         else:
             self.results(layout)
 
@@ -360,6 +366,9 @@ class Window(QMainWindow):
                                          lambda: self.open_folder(job.report_root)))
             layout.addWidget(button('Вернуться', lambda: self.navigate(self.mode), glyph='back'))
             layout.addStretch()
+            return
+        if action == 'routes':
+            self.navigate('routes', catalog=job.result)
             return
         if action == 'batches':
             self.show_batches(job.result)

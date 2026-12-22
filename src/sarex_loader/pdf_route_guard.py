@@ -6,7 +6,7 @@ select another Excel row, or grant permission to upload/create anything.
 
 import re
 
-VERSION = 'filename-context-v4'
+VERSION = 'filename-context-v5'
 ROOTS = {2066367, 2067117}
 # Filename/Excel discrepancies are evidence. The short upload commands may accept
 # only these codes after selecting an Excel row and confirming its verified route.
@@ -28,6 +28,7 @@ def families(value):
     for family, variants in {
         'Хедмайнер': {'хедмайнер'}, 'БиДжи': {'биджи', 'биджии', 'биджиинжиниринг'},
         'РСУ': {'рсу'}, 'ЮСР': {'юср'}, 'Сфера': {'сфера'}, 'НПО Процесс': {'процесс'},
+        'ЕРМС Сибири': {'ермс', 'ерсм'},
         'СМИ': {'сми', 'союзмаш'}, 'НТГ': {'нтг', 'нерудтрейдгрупп'},
         'ИТЭ': {'итэ', 'интертехэлектро'}, 'Новолекс': {'новолекс'},
         'Энергосервис': {'энергосервис'}, 'ТСМ': {'тсм', 'таймырстроймонтаж'},

@@ -89,16 +89,13 @@ def _run_profile(command, profile, excel, root_url, results, settings, *, pdf=No
     if route_ask is not None:
         from sarex_loader.route_discovery import RouteStore, prepare
 
-        try:
-            store = RouteStore(profile, config.tree,
-                               hashlib.sha256(settings.username.encode('utf-8')).hexdigest(),
-                               [config.registries[0].excel, *protected[1:], results])
-        except ValidationError:
-            print('Локальный словарь маршрутов недоступен. Используются согласованные правила.')
-        else:
-            def route_discovery(cfg, registry, tree, entries):
-                return prepare(cfg, registry, tree, entries, store,
-                               None if resume_plan is not None else route_ask)
+        store = RouteStore(profile, config.tree,
+                           hashlib.sha256(settings.username.encode('utf-8')).hexdigest(),
+                           [config.registries[0].excel, *protected[1:], results])
+
+        def route_discovery(cfg, registry, tree, entries):
+            return prepare(cfg, registry, tree, entries, store,
+                           None if resume_plan is not None else route_ask)
     if command in ('preview', 'load'):
         from sarex_loader.upload_preview import run_full_preview
 

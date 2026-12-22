@@ -661,7 +661,9 @@ def test_discovery_finds_empty_new_contractor_and_deeper_inspection_branch(sampl
     first = result.routes[profile].propose(records[0])[0]
     detail = route_details(tree, root, first['components'], set())
     assert detail['parent_id'] == 700
-    assert detail['naming']['status'] != 'MONTH_NAME_INFERRED'
+    assert detail['naming']['status'] == 'MONTH_NAME_INFERRED'
+    assert detail['naming']['name'] == '2026-10'
+    assert detail['naming']['anchors_checked'] == 0
     assert result.routes[profile].propose(records[1])[0]['discovered_route']['parent_id'] == 704
     repeated, log = discover(config, registry, tree, entries, saved,
                              lambda prompt: pytest.fail(prompt))
@@ -1005,3 +1007,78 @@ def test_no_move_suppresses_question_and_keeps_source(sample, tmp_path, https_mo
     assert missing.exists() and not (pdf / 'не найдено').exists()
     assert not result['moves'] and not result['local_move_plan']
     assert not https_mock.sockets
+
+
+def test_new_parent_does_not_silently_replace_a_configured_route(sample, tmp_path):
+    from sarex_loader.route_discovery import discover
+
+    _, preview, tree, old_document, nodes, _, pdf = sample
+    config = preview.config
+    kind = config.registries[0].inspection_type
+
+    def add(parent, name, identifier):
+        path = f'{parent}.{identifier}'
+        item = {'id': identifier, 'name': name, 'path': path, 'is_folder': True}
+        add_response(tree, json.dumps({'documents': [item]}).encode(),
+                     1024**2, queried_folder=identifier)
+        tree.observation['queried_at'][str(identifier)] = '2026-10-05T12:00:00+00:00'
+        return path
+
+    saved = {}
+
+    def check(label, ask=None):
+        def routes(cfg, registry, index, entries):
+            return discover(cfg, registry, index, entries, saved, ask)
+        report = run_full_preview(config, {kind: [pdf]}, tmp_path / label, flat=True,
+                                  tree_index=tree, route_discovery=routes)
+        return report['files'][0]
+
+    assert check('old')['folder_id'] == 503
+    branch = add(nodes[1]['path'], 'ООО Компания', 710)
+    declined = check('decline', lambda prompt: '')
+    assert not declined['ready_by_metadata'] and not declined['folder_id'] and not saved
+    assert 'AMBIGUOUS_ROUTE' in declined['reasons']
+    assert not check('resume')['folder_id']
+    questions = []
+    chosen = check('new', lambda prompt: questions.append(prompt) or '710')
+    assert len(questions) == 1 and '502' in questions[0] and '710' in questions[0]
+    assert chosen['parent_id'] == 710 and chosen['naming']['name'] == '2026-10'
+    add(branch, '2026-10', 711)
+    repeated = check('month', lambda _: pytest.fail('A month is not a new route'))
+    assert repeated['folder_id'] == 711 and len(saved) == 1
+    add_response(tree, json.dumps({'documents': [old_document]}).encode(), 1024**2)
+    duplicate = check('duplicate')
+    assert duplicate['remote_document_ids'] == [old_document['id']]
+    assert not duplicate['ready_by_metadata']
+    add(nodes[1]['path'], 'АО Компания', 720)
+    assert 'AMBIGUOUS_ROUTE' in check('third')['reasons']
+    assert check('keep', lambda _: '710')['folder_id'] == 711
+    assert check('again')['folder_id'] == 711
+
+
+def test_new_office_using_excel_name_beside_configured_alias(sample):
+    from sarex_loader.route_discovery import discover
+
+    _, preview, tree, _, nodes, _, _ = sample
+    config = preview.config
+    kind = config.registries[0].inspection_type
+    path = nodes[0]['path']
+    for identifier, name in [(810, '08-Синтетический офис'), (811, 'Компания')]:
+        path += f'.{identifier}'
+        item = {'id': identifier, 'name': name, 'path': path, 'is_folder': True}
+        add_response(tree, json.dumps({'documents': [item]}).encode(),
+                     1024**2, queried_folder=identifier)
+        tree.observation['queried_at'][str(identifier)] = '2026-10-05T12:00:00+00:00'
+    row = {'office': 'Синтетический офис', 'contractor': 'Синтетическая компания',
+           'sheet': 'Реестр', 'row': 2, 'id_key': '1', 'number': '123', 'date': '2026-10-05',
+           'month': '2026-10', 'url_class': 'EMPTY'}
+    registry = {'registry_type': kind, 'records': [row], 'status': 'CLEAN', 'issues': []}
+    entries = [('2026-10-05-Синтетика-123.pdf', None)]
+    saved = {}
+    blocked, _ = discover(config, registry, tree, entries, saved, None)
+    assert blocked.routes[kind].propose(row) == (None, 'AMBIGUOUS_ROUTE')
+    chosen, _ = discover(config, registry, tree, entries, saved, lambda _: '811')
+    assert chosen.routes[kind].propose(row)[0]['components'] == [
+        '08-Синтетический офис', 'Компания', '{month:2026-10}']
+    repeat, _ = discover(config, registry, tree, entries, saved, None)
+    assert repeat.routes[kind].propose(row) == chosen.routes[kind].propose(row)

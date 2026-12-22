@@ -51,12 +51,13 @@ def excel(tmp_path):
     return path
 
 
-def _wire_tree(profile, month='2026-10', *, documents=()):
+def _wire_tree(profile, month='2026-10', *, documents=(), office='01-ОФ', branch=None):
     root, root_name = PROFILE_ROOTS[profile]
     nodes = []
     path = '1'
-    branch = [(20, 'РТИ'), (30, 'Инспекции')] if profile == 'sk' else [(20, 'РТ-Инжиниринг')]
-    for identifier, name in [(root, root_name), (10, '01-ОФ'), *branch, (40, month)]:
+    if branch is None:
+        branch = [(20, 'РТИ'), (30, 'Инспекции')] if profile == 'sk' else [(20, 'РТ-Инжиниринг')]
+    for identifier, name in [(root, root_name), (10, office), *branch, (40, month)]:
         path += f'.{identifier}'
         nodes.append({'id': identifier, 'name': name, 'path': path, 'is_folder': True})
     pdfs = [{'id': identifier, 'name': name, 'path': f'{path}.{identifier}', 'is_folder': False}
@@ -66,6 +67,115 @@ def _wire_tree(profile, month='2026-10', *, documents=()):
         selected = [n for n in [*nodes, *pdfs] if str(n['id']) in ancestors
                     or n['path'].rsplit('.', 1)[0] == node['path']]
         yield wire({'documents': selected})
+
+
+def test_sfera_month_exceptions_do_not_hide_future_months_or_other_conflicts(excel):
+    from dataclasses import replace
+
+    root = PROFILE_ROOTS['sk'][0]
+    rules = profile_config('sk', excel, f'https://lk.sarex.io/documentations/{root}').routes['sk']
+    record = {'office': 'ИиТС (И)', 'contractor': 'ООО "Сфера"'}
+    base = ['04-ИиТС (И)', 'СФЕРА', 'Инспекции']
+    for month in ('2026-03', '2026-04', '2026-05', '2026-06', '2026-08',
+                  '2026-07', '2026-09', '2026-10', '2026-11', '2026-12', '2027-03'):
+        proposal, error = rules.propose({**record, 'month': month})
+        archive = ['2026-09'] if month in {
+            '2026-03', '2026-04', '2026-05', '2026-06', '2026-08'} else []
+        assert not error and proposal['components'] == [*base, *archive, '{month:' + month + '}']
+
+    dated, = [r for r in rules.layouts if r['contractor'] == 'СФЕРА' and 'months' in r]
+    ordinary = {k: v for k, v in dated.items() if k != 'months'}
+    march = {**record, 'month': '2026-03'}
+    assert replace(rules, layouts=[dated]).propose(
+        {**record, 'month': '2026-10'}) == (None, 'ROUTE_NOT_CONFIGURED')
+    for other in (ordinary, dated):
+        assert replace(rules, layouts=[dated, other]).propose(march) == (None, 'AMBIGUOUS_ROUTE')
+    with pytest.raises(ValidationError, match='ROUTING_LAYOUTS_INVALID'):
+        replace(rules, layouts=[{**dated, 'other_months': True}])
+
+
+@pytest.mark.parametrize(('profile', 'company', 'body', 'month', 'branch'), [
+    ('sk', 'ООО "Сфера"', 'Сфера', '2026-10', ['СФЕРА', 'Инспекции']),
+    ('sk', 'ООО "Сфера"', 'Сфера', '2026-03', ['СФЕРА', 'Инспекции', '2026-09']),
+    ('vk', 'ООО "Сфера"', 'Сфера', '2026-03', ['Сфера']),
+    ('sk', 'ООО "ЕРСМ Сибири"', 'ЕРМС', '2026-10', ['ЕРМС Сибири', 'Инспекции']),
+    ('vk', 'ООО "ЕРМС Сибири"', 'ЕРСМ', '2026-10', ['ЕРМС Сибири']),
+    ('vk', 'ООО "ЕРСМ Сибири" (Общ. №1.1 и №1.2)', 'ЕРМС', '2026-10', ['ЕРМС Сибири']),
+])
+def test_sfera_and_erms_dry_run_and_fill(
+        excel, tmp_path, monkeypatch, https_mock, profile, company, body, month, branch):
+    from sarex_loader import recursive_gateway
+    from sarex_loader.gateway_retry import GetRetrier
+
+    monkeypatch.setattr(recursive_gateway, 'GetRetrier', lambda: GetRetrier(interval=0))
+    sheet = 'Реестр СК' if profile == 'sk' else 'Реестр ВК'
+    office = '04-ИиТС (И)' if profile == 'sk' else '04-ППИ/ИиТС(И)'
+    book = load_workbook(excel)
+    book[sheet].delete_rows(2, 7)
+    book[sheet].append([None, '', 'ИиТС (И)', '123', 1, datetime.fromisoformat(month + '-01'),
+                        company])
+    book.save(excel)
+    book.close()
+    before = excel.read_bytes()
+    pdf = tmp_path / 'Сканы'
+    pdf.mkdir()
+    name = f'{month}-01-ИиТС (И)-{body}-123.pdf'
+    (pdf / name).write_bytes(synthetic_pdf_bytes())
+    root = PROFILE_ROOTS[profile][0]
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr('builtins.input', lambda prompt: pytest.fail(prompt))
+    monkeypatch.setattr(customer_launcher, 'collect_inputs', lambda cmd, _: {
+        'excel': excel, 'pdf': None if cmd == 'fill' else pdf,
+        'root_url': f'https://lk.sarex.io/documentations/{root}',
+        'preview_sheet': sheet})
+    for command in ('-load', '-fill'):
+        results = tmp_path / command
+        monkeypatch.setattr(customer_launcher, 'require_settings', lambda dest=results:
+                            UserSettings('synthetic', 'synthetic', results_dir=dest))
+        docs = [(51, name)] if command == '-fill' else []
+        https_mock.responses = [wire({'access': 'synthetic', 'refresh': 'synthetic'}),
+                                *_wire_tree(profile, month, documents=docs, office=office,
+                                            branch=list(enumerate(branch, 20)))]
+        args = [command, profile, '--dry-run'] if command == '-load' else [command, profile]
+        assert customer_launcher.main(args) == 0
+        assert not https_mock.responses and excel.read_bytes() == before
+        result, = results.iterdir()
+        if command == '-load':
+            with ZipFile(result / 'технические-данные.zip') as archive:
+                report, = [n for n in archive.namelist() if n.endswith('dry_run_review.json')]
+                item, = json.loads(archive.read(report))['decisions']
+            assert item['status'] == 'METADATA_MATCH'
+            assert item['selected']['match_level'] == 'STRICT'
+            assert item['selected']['folder_id'] == 40
+        else:
+            copy = load_workbook(result / f'registry-{profile}.xlsx', read_only=True)
+            try:
+                assert copy[sheet]['A2'].value == 'https://lk.sarex.io/documentations/51'
+            finally:
+                copy.close()
+    assert all(bytes(s.sent).startswith((b'POST /api/token/ ', b'GET /gateway/'))
+               for s in https_mock.sockets)
+
+
+def test_erms_spelling_does_not_override_another_office_company_or_duplicate(excel):
+    from sarex_loader.pdf_route_guard import filename_route_checks
+
+    root = PROFILE_ROOTS['sk'][0]
+    rules = profile_config('sk', excel, f'https://lk.sarex.io/documentations/{root}').routes['sk']
+    row = {'office': 'ИиТС (И)', 'contractor': 'ЕРСМ', 'month': '2026-10'}
+    assert rules.propose({**row, 'office': 'МГ'}) == (None, 'ROUTE_NOT_CONFIGURED')
+    assert rules.propose({**row, 'contractor': 'ЕРМС (ГТС)'})[0] is None
+    conflict, = filename_route_checks('2026-10-01-Сфера-123.pdf', row, root)
+    assert conflict['code'] == 'PDF_CONTRACTOR_MISMATCH'
+    tree = FolderResolver()
+    for payload in _wire_tree('sk', office='04-ИиТС (И)',
+                              branch=[(20, 'ЕРМС Сибири'), (30, 'Инспекции')]):
+        add_response(tree, payload.split(b'\r\n\r\n')[1], 1024**2)
+    proposal, _ = rules.propose(row)
+    assert tree.resolve(root, proposal['components']).folder_id == 40
+    duplicate = {'id': 21, 'name': 'ЕРСМ Сибири', 'is_folder': True, 'path': f'1.{root}.10.21'}
+    add_response(tree, json.dumps({'documents': [duplicate]}).encode(), 1024**2)
+    assert tree.resolve(root, proposal['components']).status == 'AMBIGUOUS_FOLDER'
 
 
 @pytest.mark.parametrize(('profile', 'choice', 'label'), [('sk', '1', 'СК'), ('vk', '2', 'ВК')])

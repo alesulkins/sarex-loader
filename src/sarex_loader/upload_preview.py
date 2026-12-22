@@ -258,13 +258,17 @@ def run_full_preview(config, pdf_roots, output, *, confirmed_missing=(), flat=Fa
         ids = set(remote_names.get((folder_id, collision_key(file['filename'])), []))
         excel_date = candidate.get('date')
         branch = index.documents[folder_id].path_ids[-2] if folder_id else parent_id
-        ids.update(remote_branch_names.get((branch, collision_key(file['filename'])), ()))
+        route = (candidate.get('proposed_folder') or {}).get('discovered_route') or {}
+        branches = {branch, *route.get('alternate_parents', ())}
+        for parent in branches:
+            ids.update(remote_branch_names.get((parent, collision_key(file['filename'])), ()))
         candidates = set()
         for number in numbers:
             candidates.update(remote_numbers.get((folder_id, collision_key(number)), []))
             # A PDF can be filed under a neighbouring month even when its
             # filename date and Excel date agree. Check the same contractor branch.
-            candidates.update(remote_branch_numbers.get((branch, collision_key(number)), ()))
+            for parent in branches:
+                candidates.update(remote_branch_numbers.get((parent, collision_key(number)), ()))
         ids.update(identifier for identifier in candidates if pdf_dates_may_match(
             index.documents[identifier].name, file['filename'], excel_date=excel_date))
         return sorted(ids)

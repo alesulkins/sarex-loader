@@ -90,10 +90,16 @@ def execute(task, channel):
         return read_report(task['path'])
     if action == 'diagnostics':
         return report_commands.command(['-diagnostics', str(task['path'])])
-    if action not in ('preview', 'trial', 'fill', 'load', 'batches'):
+    if action not in ('preview', 'trial', 'fill', 'load', 'batches', 'routes'):
         raise ValidationError('Неизвестный режим запуска.')
     profile = task['profile']
     settings = require_settings()
+    if action == 'routes':
+        from sarex_loader.route_catalog import open_catalog
+
+        if task.get('excel') and task['sheet'] not in workbook_sheets(task['excel'], profile):
+            raise ValidationError('Проверьте выбранный лист Excel.')
+        return open_catalog(task, settings)
     if action == 'batches':
         return [b for b in interrupted_batches(settings, profile)
                 if b.get('has_resume_entries') is not False]

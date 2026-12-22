@@ -517,3 +517,211 @@ def test_review_deduplicates_filename_context_without_hiding_remote_documents():
     assert describe('OFFICE_NOT_CONFIRMED_BY_FILENAME') not in text
     assert all(describe(code) in text for code in codes - {'OFFICE_NOT_CONFIRMED_BY_FILENAME'})
     assert len(codes) == 4
+
+
+def _route_responses(profile, extra=''):
+    from sarex_loader.recursive_gateway import PROFILE_ROOTS
+
+    root, name = PROFILE_ROOTS[profile]
+    nodes = []
+
+    def node(identifier, name, parent):
+        item = dict(id=identifier, name=name, is_folder=True, path=f'{parent}.{identifier}')
+        nodes.append(item)
+        return item['path']
+
+    office = node(10, '01-ОФ', node(root, name, '1'))
+    old = node(20, 'РТИ' if profile == 'sk' else 'РТ-Инжиниринг', office)
+    if extra:
+        node(21, extra, office)
+    if profile == 'sk':
+        old = node(30, 'Инспекции', old)
+    node(40, '2026-10', old)
+    yield wire({'access': 'synthetic-access', 'refresh': 'synthetic'})
+    for item in nodes:
+        yield wire({'documents': [n for n in nodes if n == item
+                                  or n['path'].rsplit('.', 1)[0] == item['path']]})
+
+
+@pytest.mark.parametrize('profile', ['sk', 'vk'])
+def test_routes_screen_refresh_select_reopen_check_preview_and_forget(
+        window, excel, tmp_path, profile, https_mock, monkeypatch):
+    from PySide6.QtWidgets import QTableWidget
+
+    from sarex_loader.safety import ValidationError
+
+    original = excel.read_bytes()
+    window.profile = profile
+    window.links['routes'].click()
+    window.form.excel.setText(str(excel))
+    window.form.excel.commit()
+    assert window.form.sheet.currentText() == ('Реестр СК' if profile == 'sk' else 'Реестр ВК')
+    https_mock.responses = list(_route_responses(profile))
+    window.form.refresh.click()
+    first = wait(window)
+    assert not first.changes and window.form.selected.status == 'По правилам'
+    https_mock.responses = list(_route_responses(profile, 'РТ-Инжиниринг (новый)'))
+    window.form.refresh.click()
+    second = wait(window)
+    assert second.changes == {21: 'Новая папка'}
+    assert window.form.selected.status == 'Нужен выбор'
+    assert not https_mock.responses
+    assert all(bytes(s.sent).startswith((b'GET ', b'POST /api/token/ '))
+               for s in https_mock.sockets)
+    with pytest.raises(ValidationError):
+        second.update(window.form.selected, 40, load_settings())
+    with pytest.raises(ValidationError):
+        second.update(window.form.selected, 21, UserSettings('other', 'synthetic'))
+
+    def confirm():
+        dialog = QApplication.activeModalWidget()
+        table = dialog.findChild(QTableWidget)
+        table.selectRow(1)
+        dialog.agreement.click()
+        dialog.ok.click()
+
+    QTimer.singleShot(0, confirm)
+    window.form.edit.click()
+    assert window.form.selected.status == 'Подтверждён'
+    assert window.form.identifier == 21 and window.form.remove.isEnabled()
+    calls = len(https_mock.sockets)
+    window.navigate('preview')
+    directory = tmp_path / 'PDF'
+    directory.mkdir()
+    (directory / '2026-10-01-ОФ-РТИ-1.pdf').write_bytes(synthetic_pdf_bytes())
+    window.form.pdf.setText(str(directory))
+    window.form.submit.click()
+    preview = wait(window)
+    file, = preview['files']
+    assert file['parent_id'] == 21 and file['naming']['name'] == '2026-10'
+    assert file['folder_status'] == 'MONTH_CREATION_REQUIRED'
+    window.navigate('routes')
+    window.form.cached.click()
+    wait(window)
+    assert window.form.identifier == 21 and window.form.selected.saved
+    assert len(https_mock.sockets) == calls
+    assert excel.read_bytes() == original
+    https_mock.responses = list(_route_responses(profile, 'РТ-Инжиниринг (другой)'))
+    window.form.refresh.click()
+    edited = wait(window)
+    assert edited.changes == {21: 'Переименована'}
+    assert window.form.selected.status == 'Проверить заново'
+    assert not window.form.open.isEnabled()
+    QTimer.singleShot(0, lambda: QApplication.activeModalWidget().ok.click())
+    window.form.remove.click()
+    assert not edited.saved and not window.form.selected.saved
+    assert not https_mock.responses
+    assert window.form.selected.status == 'Нужен выбор'
+    window.resize(850, 580)
+    QApplication.processEvents()
+    assert window.scroll.horizontalScrollBar().maximum() == 0
+
+
+def test_routes_without_workbook_new_alias_and_stale_or_interrupted_refresh(
+        window, https_mock, monkeypatch):
+    from sarex_loader import route_catalog
+    from sarex_loader.route_discovery import pair_key
+    from sarex_loader.safety import ValidationError
+
+    window.navigate('routes')
+    window.form.cached.click()
+    wait(window, expect_error=True)
+    assert not https_mock.sockets
+    window.navigate('routes')
+    https_mock.responses = list(_route_responses('sk'))
+    window.form.refresh.click()
+    catalog = wait(window)
+    row = catalog.row(pair_key('ОФ', 'ООО "РТ-Инжиниринг" (новое название)'))
+    assert not catalog.row(pair_key('ОФ', 'ООО "Новый подрядчик"')).options.get(30)
+    assert row.options.get(30) and not row.options.get(40)
+    assert not catalog.row(pair_key('ТЭЦ', row.contractor)).options.get(30)
+    assert not catalog.row(pair_key('ОФ', 'РТИ-Строй')).options.get(30)
+    settings = load_settings()
+    catalog.update(row, 30, settings)
+    assert catalog.rows[row.key].status == 'Подтверждён'
+    cached = catalog.cache.path.read_bytes()
+    incomplete = catalog.index
+    incomplete.observation['traversal_status'] = 'INCOMPLETE'
+    monkeypatch.setattr(route_catalog, 'read_tree', lambda *_args, **_kwargs: incomplete)
+    window.form.refresh.click()
+    wait(window, expect_error=True)
+    assert catalog.cache.path.read_bytes() == cached
+    window.navigate('routes')
+    window.form.cached.click()
+    restored = wait(window)
+    assert restored.rows[row.key].identifier == 30
+    assert restored.rows[row.key].status == 'Подтверждён'
+    restored.cache.invalidate()
+    with pytest.raises(ValidationError, match='Снимок'):
+        restored.update(restored.rows[row.key], 30, settings)
+    assert restored.store.load()[row.key]['ids'][-1] == 30
+    assert not https_mock.responses
+
+
+def test_selected_route_first_month_plan_and_fill_in_same_branch(
+        window, example, tmp_path, https_mock, monkeypatch):
+    """The chosen branch must survive dry-run, a fresh tree and first-month creation."""
+    from sarex_loader import production_upload
+
+    e = example
+    profile = e.config.registries[0].inspection_type
+    book = load_workbook(e.excel)
+    book.active.title = 'Реестр СК' if profile == 'sk' else 'Реестр ВК'
+    book.active['C2'] = 'ОФ'
+    book.active['D2'] = 'ООО "РТ-Инжиниринг"'
+    book.save(e.excel)
+    book.close()
+    original = e.excel.read_bytes()
+    scan = next(e.pdf.iterdir()).rename(e.pdf / '2026-11-05-ОФ-РТИ-123.pdf')
+    save_settings(UserSettings('demo', 'synthetic', True, str(tmp_path / 'reports')))
+    window.profile = profile
+    window.navigate('routes')
+    window.form.excel.setText(str(e.excel))
+    window.form.excel.commit()
+    https_mock.responses = list(_route_responses(profile, 'РТ-Инжиниринг (новый)'))
+    window.form.refresh.click()
+    catalog = wait(window)
+    window.form.save(window.form.selected, 21)
+    parent = catalog.index.documents[21]
+    assert window.form.identifier == parent.id
+    window.navigate('preview')
+    window.form.pdf.setText(str(e.pdf))
+    window.form.create.click()
+    prompts = []
+
+    def choose(parent, kind, data):
+        prompts.append(kind)
+        return True if kind in {'plan', 'months'} else None
+
+    monkeypatch.setattr(desktop, 'decide', choose)
+    window.form.trial.click()
+    trial = wait(window)
+    assert trial['files'][0]['parent_id'] == 21
+    assert not prompts and e.excel.read_bytes() == original
+    monkeypatch.setattr(profile_workflow, '_profile_tree',
+                        lambda *args, **kwargs: (catalog.index, None))
+    monkeypatch.setattr(production_upload, 'fresh_children', actual_fresh_children)
+    monkeypatch.setattr(production_upload, 'gateway_login', folders.gateway_login)
+    for position, identifier in [(0, e.root), (-2, parent.id)]:
+        node = catalog.index.documents[identifier]
+        e.nodes[position].update(name=node.name, id=node.id, path='.'.join(map(str, node.path_ids)))
+    e.created['path'] = e.nodes[-2]['path'] + '.900001'
+    doc = {'id': 900002, 'name': scan.name, 'is_folder': False, 'type': 'pdf',
+           'disk_id': e.created['disk_id'], 'path': e.created['path'] + '.900002', 'bundles': None}
+    https_mock.responses = new_month_upload_responses(e, doc)
+    https_mock.responses[2] = wire({'documents': [e.nodes[-2]]})
+    https_mock.responses[5] = wire({'documents': [e.nodes[-2], e.created]})
+    window.resume_plan(*window.trial)
+    result = wait(window)
+    assert prompts == ['plan', 'months'] and not https_mock.responses
+    assert result['folders'][0]['parent_id'] == 21
+    assert result['uploaded'] == result['urls_written'] == 1
+    assert urls(e.excel) == ['https://lk.sarex.io/documentations/900002']
+    add_remote(catalog.index, [doc])
+    e.excel.write_bytes(original)
+    window.navigate('fill')
+    window.form.submit.click()
+    recovery = wait(window)
+    assert recovery['urls_written'] == 1 and e.excel.read_bytes() == original
+    assert urls(recovery['excel_copy']) == ['https://lk.sarex.io/documentations/900002']
+    assert prompts == ['plan', 'months']

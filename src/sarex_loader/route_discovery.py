@@ -8,7 +8,7 @@ import stat
 import subprocess
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,13 +16,19 @@ from sarex_loader.api_models import valid_id
 from sarex_loader.config import checked_path
 from sarex_loader.console import printable_console_text
 from sarex_loader.file_safety import pinned_directory, read_snapshot
-from sarex_loader.folder_resolver import calendar_month, company_key, tree_component
+from sarex_loader.folder_resolver import (
+    calendar_folder,
+    calendar_month,
+    company_key,
+    tree_component,
+)
 from sarex_loader.matching import NumberSuffixGuard, pdf_calendar_date
 from sarex_loader.pdf_route_guard import (
     SCOPES,
     destination_check,
     families,
     filename_metadata,
+    krok_scopes,
     required_parent,
     words,
 )
@@ -58,6 +64,11 @@ def _key(record, filename):
     return json.dumps([record['office'], record['contractor'],
                        _pattern(filename, record['number'])],
                       ensure_ascii=False, separators=(',', ':'))
+
+
+def pair_key(office, contractor):
+    # '*' cannot be emitted by the filename tokenizer.
+    return json.dumps([office, contractor, '*'], ensure_ascii=False, separators=(',', ':'))
 
 
 class RouteStore:
@@ -117,11 +128,16 @@ class RouteStore:
                 fields = json.loads(key)
                 if (type(fields) is not list or len(fields) != 3
                         or any(type(v) is not str for v in fields)
-                        or type(entry) is not dict or set(entry) != {'ids', 'names', 'mode'}
+                        or type(entry) is not dict
+                        or set(entry) - {'choices'} != {'ids', 'names', 'mode'}
+                        or 'choices' in entry and not re.fullmatch('[a-f0-9]{64}', entry['choices'])
                         or entry['mode'] not in {'automatic', 'operator'}
+                        or fields[2] == '*' and (entry['mode'] != 'operator'
+                                                or 'choices' not in entry)
                         or type(entry['ids']) is not list or type(entry['names']) is not list
                         or len(entry['ids']) != len(entry['names']) + 1
                         or not 2 <= len(entry['ids']) <= MAX_BRANCH_DEPTH + 1
+                        or entry['ids'][0] != self.scope['root_id']
                         or not all(valid_id(i) for i in entry['ids'])
                         or not all(tree_component(n) for n in entry['names'])):
                     raise ValueError
@@ -174,6 +190,7 @@ def _branches(index, root):
         names = [index.documents[i].name for i in ids[1:]]
         key = (company.id, parent.id)
         if (key not in seen and len(names) <= MAX_BRANCH_DEPTH
+                and not any(calendar_folder(n) for n in names)
                 and not any('{' in n or '}' in n for n in names)):
             seen.add(key)
             found.append((office, company, parent, {'ids': ids, 'names': names}))
@@ -188,7 +205,8 @@ def _branches(index, root):
             if not child.is_folder or calendar_month(child.name):
                 continue
             if child.name.casefold() == 'инспекции':
-                if has_months(child):
+                if has_months(child) or not any(
+                        d.is_folder for d in index.children[child.id].values()):
                     append(office, office, child)
                 pairs = [(company, company) for company in index.children[child.id].values()
                          if company.is_folder and not calendar_month(company.name)]
@@ -198,9 +216,8 @@ def _branches(index, root):
                     if sub.is_folder and sub.name.casefold() == 'инспекции']
             for company, parent in pairs:
                 explicit = child.name.casefold() == 'инспекции' or parent.id != child.id
-                # An exact, empty contractor leaf is evidence of a parent, but
-                # month naming remains blocked until there is a calendar anchor.
-                empty_leaf = not index.children[parent.id]
+                # Direct files do not prevent creating the first month here.
+                empty_leaf = not any(d.is_folder for d in index.children[parent.id].values())
                 if has_months(parent) or explicit or empty_leaf:
                     append(office, company, parent)
         # Additional levels can contain an explicit inspections folder. Offer
@@ -239,13 +256,13 @@ def _company_context(branch):
     return ' '.join(names[ids.index(branch[1].id) - 1:])
 
 
-def _scope_for(record, filename, branch):
+def _scope_for(record, pattern, branch):
     """An explicit branch can clarify a previously unqualified contractor only."""
     expected = families(record['contractor'])
     if set(words(record['contractor'])) & SCOPES or not expected & families(branch[1].name):
         return ()
     target = set(words(_company_context(branch))) & SCOPES
-    observed = set(words(_pattern(filename, record['number']))) & SCOPES
+    observed = set(words(pattern)) & SCOPES
     if expected & {'Хедмайнер', 'ФН Сервис'}:
         if target in ({'овн'}, {'нк'}, {'гтс'}) and observed == target:
             return tuple(sorted(target))
@@ -258,17 +275,17 @@ def _scope_for(record, filename, branch):
     return ()
 
 
-def _compatible(record, filename, branch, rules):
-    office, company, parent, entry = branch
-    expected_office = rules.offices.get(record['office'])
-    if expected_office is not None and _office(office.name) != _office(expected_office):
-        return False
+def _compatible(record, pattern, branch, rules):
+    office, company, parent, _ = branch
     expected = families(record['contractor'])
     observed = families(_company_context(branch))
     allowed_families = expected | ({'Хедмайнер', 'ФН Сервис'}
                                    if expected & {'Хедмайнер', 'ФН Сервис'} else set())
     if expected and observed and not observed <= allowed_families:
         return False
+    if 'КРОК' in expected and (project := krok_scopes(record['contractor'])):
+        if project != krok_scopes(_company_context(branch)):
+            return False
     # A specific Excel designation may never become another one through discovery.
     scope = set(words(record['contractor'])) & DESIGNATIONS
     target = (set(words(_company_context(branch))) & DESIGNATIONS
@@ -278,16 +295,19 @@ def _compatible(record, filename, branch, rules):
         return False
     if scope and target and scope != target:
         return False
-    filename_scope = set(words(_pattern(filename, record['number']))) & DESIGNATIONS
+    filename_scope = set(words(pattern)) & DESIGNATIONS
     # Filename evidence can help locate a scoped branch for an unqualified Excel
     # contractor. If Excel already specifies the scope, only Excel may select it.
     if not scope:
         target_scope = target & protected_scope
         if target_scope and not target_scope & filename_scope:
             return False
+        if target_scope & {'мост', 'пад', 'мад'} and 'НТГ' in expected and (
+                target_scope != filename_scope & {'мост', 'пад', 'мад'}):
+            return False
         if target_scope & {'овн', 'нк', 'гтс'} and filename_scope & SCOPES != target_scope:
             return False
-    scope_extension = {'scope': _scope_for(record, filename, branch), 'mode': 'operator'}
+    scope_extension = {'scope': _scope_for(record, pattern, branch), 'mode': 'operator'}
     scoped = {**record, 'proposed_folder': {'discovered_route': scope_extension}}
     return destination_check(rules.root_id, scoped, parent.path_ids) is None
 
@@ -302,15 +322,114 @@ def _company_base(value):
     return _company(re.sub(r'\s*\([^)]*\)', '', value))
 
 
-def _missing_parent(index, root, proposal, month):
-    parts = proposal['components']
-    if not parts or parts[-1] not in {month, '{month:' + month + '}'}:
-        return False
-    return resolve_observed_path(index, root, parts[:-1]).status == (
-        'FOLDER_NOT_RESOLVED_IN_SNAPSHOT')
+@dataclass
+class RouteOptions:
+    current: int | None
+    choices: dict
+    manual: dict
+    exact: list
+    replacing: bool = False
+    fixed: bool = False
+
+    def fingerprint(self):
+        # Months, PDF IDs and the order in the Gateway response are immaterial.
+        paths = [b[3] for _, b in sorted(self.choices.items())]
+        return hashlib.sha256(json.dumps(paths, sort_keys=True).encode()).hexdigest()
+
+    def remembers(self, entry):
+        if not entry or self.fixed:
+            return False
+        branch = self.get(entry['ids'][-1])
+        if not branch or any(entry[k] != branch[3][k] for k in ('ids', 'names')):
+            return False
+        if 'choices' not in entry:  # Older dictionaries did not record alternatives.
+            return not self.choices.keys() - {branch[2].id}
+        return entry['choices'] == self.fingerprint()
+
+    def get(self, identifier):
+        return self.choices.get(identifier) or self.manual.get(identifier)
 
 
-def _choose(record, filename, candidates, ask, *, index, root, manual=()):
+def route_options(index, rules, branches, record, pattern=''):
+    """One set of allowed parents for the editor, preview, recovery and upload."""
+    root = int(rules.root_id)
+    office, company = record['office'], record['contractor']
+    expected_office = rules.offices.get(office, office)
+    expected_company = rules.contractors.get(company, company)
+    proposal, error = rules.base_route(record, template='month' not in record)
+    layouts = [r for r in rules.layouts if r['office'] == rules.offices.get(office)
+               and r['contractor'] == rules.contractors.get(company)]
+    fixed = any(record.get('month') in r.get('months', ()) for r in layouts)
+    current = None
+    if proposal:
+        parts = proposal['components']
+        month = record.get('month', '{month}')
+        if parts[-1] not in {month, '{month:' + month + '}'}:
+            return RouteOptions(None, {}, {}, [], fixed=True)
+        result = resolve_observed_path(index, root, parts[:-1])
+        current = result.folder_id
+        if not current and result.status not in {
+                'FOLDER_NOT_RESOLVED_IN_SNAPSHOT', 'AMBIGUOUS_FOLDER'}:
+            return RouteOptions(None, {}, {}, [], fixed=True)
+    elif error not in MISSING_RULES or layouts:
+        return RouteOptions(None, {}, {}, [], fixed=True)
+
+    keys = {_company(company), _company(expected_company)}
+    canonical = _office(expected_office)
+    offices = {canonical, _office(office)}
+    family = families(company)
+    exact, related, general, manual = {}, {}, {}, {}
+    for branch in branches:
+        office_doc, company_doc, parent, _ = branch
+        office_key = _office(office_doc.name)
+        same_office = office_key in offices
+        same_name = company_doc.id != office_doc.id and _company(company_doc.name) in keys
+        if not same_office and (office in rules.offices or not same_name):
+            continue
+        if not _verified(index, root, branch):
+            continue
+        if parent.id == current:
+            if destination_check(root, record, parent.path_ids) is None:
+                related[parent.id] = branch
+            continue
+        if fixed or not _compatible(record, pattern, branch, rules):
+            continue
+        if office_doc.id == company_doc.id:
+            if same_office:
+                general[parent.id] = branch
+        # A newly created office can use the literal Excel name instead of
+        # its configured alias. Such a change always requires a human choice.
+        elif same_name and office_key == canonical:
+            exact[parent.id] = branch
+        elif (same_name or family & families(company_doc.name)
+              or _company_base(expected_company) == _company_base(company_doc.name)):
+            related[parent.id] = branch
+        elif (same_office and company not in rules.contractors and not family
+              and not families(_company_context(branch))):
+            manual[parent.id] = branch
+    if current and current not in related:
+        # A configured common office can have neither months nor contractors yet.
+        parent = index.documents[current]
+        ids = list(parent.path_ids[parent.path_ids.index(root):])
+        names = [index.documents[i].name for i in ids[1:]]
+        if (len(ids) < 2 or len(ids) > MAX_BRANCH_DEPTH + 1 or fixed
+                or destination_check(root, record, parent.path_ids)):
+            return RouteOptions(current, {}, {}, [], fixed=True)
+        office_doc = index.documents[ids[1]]
+        company_doc = next((index.documents[i] for i in ids[2:]
+                            if index.documents[i].name.casefold() != 'инспекции'), office_doc)
+        related[current] = (office_doc, company_doc, parent, {'ids': ids, 'names': names})
+    shared = current and related[current][0].id == related[current][1].id
+    choices = {**(general if shared or not exact and not current else {}), **related, **exact}
+    choices = dict(sorted(choices.items(), key=lambda item: (item[0] != current,
+                                                            item[1][3]['names'], item[0])))
+    manual = {k: b for k, b in manual.items() if k not in choices}
+    return RouteOptions(current, choices, manual, list(exact.values()),
+                        bool(proposal and not current), fixed)
+
+
+def _choose(record, filename, candidates, ask, *, index, root, manual=(),
+            current=None, previous=None):
     if ask is None or not (candidates or manual):
         return None
     from sarex_loader import interaction
@@ -322,19 +441,22 @@ def _choose(record, filename, candidates, ask, *, index, root, manual=()):
              f"{record['office']} / {record['contractor']}; дата {record['date'][:10]}, "
              f"месяц {record['month']}",
              f"Корень: {index.documents[root].name} (ID {root})"]
+    options = []
     for i, branch in enumerate(candidates, 1):
         entry = branch[3]
-        note = '' if _verified(index, root, branch) else ' — неоднозначный путь'
+        note = ' · по правилам' if branch[2].id == current else ''
+        if previous and entry['ids'] == previous['ids'] and entry['names'] == previous['names']:
+            note += ' · сохранено ранее'
         if branch[0].id == branch[1].id:
             note += ' — общая папка офиса, подрядчик в названии отсутствует'
-        lines.append(f"{i}. {' → '.join(entry['names'])} (ID {entry['ids'][-1]})" + note)
+        title = f"{' → '.join(entry['names'])} (ID {entry['ids'][-1]})" + note
+        lines.append(f'{i}. {title}')
+        options.append((i, title))
     if not candidates:
         lines.append('Совпадения по названию подрядчика отсутствуют. Можно указать папку вручную.')
     available = {b[2].id: b for b in [*candidates, *manual]}
     while True:
         if channel is not None:
-            options = [(i, ' → '.join(b[3]['names']) + f' (ID {b[2].id})')
-                       for i, b in enumerate(candidates, 1) if _verified(index, root, b)]
             prompt = (lines[:4], options, len(lines) > 4 + max(1, len(candidates)))
             raw = (channel.ask('route', prompt) or '').strip()
         else:
@@ -381,97 +503,87 @@ def discover(config, registry, index, entries, saved, ask):
         return config, []
     root = int(rules.root_id)
     branches = _branches(index, root)
-    if not branches:
-        return config, []
     records = registry['records']
     guard = NumberSuffixGuard((r['number'] for r in records), config.separator)
-    evidence, local_numbers = defaultdict(list), defaultdict(list)
+    evidence, local_numbers, undated = defaultdict(list), defaultdict(list), defaultdict(list)
     number_counts = Counter(r['number'] for r in records if isinstance(r['number'], str))
     dated_counts = Counter((r['number'], r['date'][:10]) for r in records
                            if isinstance(r['number'], str) and isinstance(r['date'], str))
     for filename, folder in entries:
         number, conflict = guard.resolve(filename, config.numbers.get(kind, {}).get(filename))
         day = pdf_calendar_date(filename)
-        if number and day and not conflict:
-            evidence[number, day].append((filename, folder))
-            if folder is None:
-                local_numbers[number].append((filename, folder))
+        if number and not conflict:
+            if day:
+                evidence[number, day].append((filename, folder))
+                if folder is None:
+                    local_numbers[number].append((filename, folder))
+            elif folder is not None:
+                undated[number].append((filename, folder))
     duplicate_codes = {'DUPLICATE_NUMBER', 'DUPLICATE_FOLDER_NUMBER',
                        'DUPLICATE_EXACT_DATE_NUMBER'}
     invalid = {(loc.get('sheet'), loc.get('row')) for issue in registry['issues']
                if issue['severity'] == 'error' and issue['code'] not in duplicate_codes
                for loc in issue.get('locations') or [issue]}
     decisions, chosen_branches, learned, log = {}, {}, {}, []
+    options_cache = {}
+    dated = {(r['office'], r['contractor'], m)
+             for r in rules.layouts for m in r.get('months', ())}
     for record in records:
         if (not record.get('id_key')
                 or (record['sheet'], record['row']) in invalid
                 or not all(isinstance(record.get(k), str) and record[k]
                            for k in ('office', 'contractor', 'number', 'date', 'month'))):
             continue
-        proposal, error = rules.propose(record)
-        replacing = False
-        if proposal:
-            if not _missing_parent(index, root, proposal, record['month']):
-                continue
-            replacing = True
-        elif error not in MISSING_RULES:
-            continue
-        # A known layout restricted to explicit months is still a known routing policy.
-        if not replacing and any(layout['office'] == rules.offices.get(record['office'])
-               and layout['contractor'] == rules.contractors.get(record['contractor'])
-               for layout in rules.layouts):
-            continue
         date_key = record['number'], record['date'][:10]
-        names = evidence[date_key]
+        names = evidence.get(date_key)
         can_ask = dated_counts[date_key] == 1
-        if not names and number_counts[record['number']] == 1:
-            # Third-level upload candidates may still resolve the Excel route. The
-            # date discrepancy is separately confirmed before any working plan.
+        if not names and local_numbers.get(record['number']):
+            # Third-level candidates also need the selected Excel route.
             names = local_numbers[record['number']]
-            can_ask = True
-        if len(names) != 1:
+            can_ask = number_counts[record['number']] == 1
+        if not names and undated.get(record['number']):
+            names = undated[record['number']]
+            can_ask = False
+        if not names:
             continue
         filename, observed_folder = names[0]
-        key = _key(record, filename)
+        pair = pair_key(record['office'], record['contractor'])
+        if len(names) != 1:
+            # A duplicate may refer to several different filename-specific rules.
+            if len({_key(record, name) for name, _ in names}) > 1:
+                learned[rules.record_key(record)] = {'error': 'AMBIGUOUS_ROUTE'}
+                continue
+            can_ask = False
+        pattern = _pattern(filename, record['number'])
+        pattern_key = _key(record, filename)
+        key = pair if pair in saved and pattern_key not in saved else pattern_key
         if record['url_class'] != 'EMPTY' and key not in saved:
             continue
-        if key not in decisions:
-            allowed = [b for b in branches if _compatible(record, filename, b, rules)]
+        filename_scope = frozenset(words(pattern)) & DESIGNATIONS
+        dated_key = (rules.offices.get(record['office']),
+                     rules.contractors.get(record['contractor']), record['month'])
+        cache_key = (pair, filename_scope, dated_key in dated)
+        if cache_key not in options_cache:
+            options_cache[cache_key] = route_options(index, rules, branches, record, pattern)
+        options = options_cache[cache_key]
+        if options.fixed:
+            continue
+        previous = saved.get(key)
+        if options.current and not previous and len(options.choices) == 1:
+            continue
+        decision = (key, cache_key, can_ask)
+        if decision not in decisions:
+            exact = options.exact
+            related = list(options.choices.values())
+            replacing = options.replacing
             expected_office = rules.offices.get(record['office'], record['office'])
-            expected_company = rules.contractors.get(record['contractor'], record['contractor'])
-            company_keys = {_company(expected_company), _company(record['contractor'])}
-            exact = [b for b in allowed if b[0].id != b[1].id
-                     and _office(b[0].name) == _office(expected_office)
-                     and _company(b[1].name) in company_keys]
-            exact = list({b[2].id: b for b in exact}.values())
-            related = [b for b in allowed if (
-                _office(b[0].name) == _office(expected_office)
-                and (families(record['contractor']) & families(b[1].name)
-                     or _company_base(expected_company) == _company_base(b[1].name)
-                     or observed_folder in index.children[b[2].id]))]
-            if record['office'] not in rules.offices:
-                related.extend(b for b in allowed if b not in related
-                               and b[0].id != b[1].id and _company(b[1].name) in company_keys)
-            if not exact:
-                related.extend(b for b in allowed if b not in related and b[0].id == b[1].id
-                               and _office(b[0].name) == _office(expected_office)
-                               and (observed_folder is None
-                                    or observed_folder in index.children[b[2].id]))
-            # A matching general folder and a more specific branch require a decision
-            # if the file carries a designation beyond the Excel contractor.
-            filename_scope = set(words(_pattern(filename, record['number']))) & DESIGNATIONS
-            excel_scope = set(words(record['contractor'])) & DESIGNATIONS
-            ambiguous_scope = any(
-                b not in exact and filename_scope & set(words(_company_context(b)))
-                for b in related) and bool(filename_scope - excel_scope)
-            previous = saved.get(key)
             # The previously approved exclusive HED OVN/NK branch may clarify an
             # unqualified Excel contractor when the office and filename agree.
             confirmed = []
             for branch in related:
                 if _office(branch[0].name) != _office(expected_office):
                     continue
-                scope = _scope_for(record, filename, branch)
+                scope = _scope_for(record, pattern, branch)
                 if scope not in {('овн',), ('нк',)}:
                     continue
                 scoped = {**record, 'proposed_folder': {'discovered_route': {
@@ -480,81 +592,59 @@ def discover(config, registry, index, entries, saved, ask):
                 if parent and parent == branch[2].id and _verified(index, root, branch):
                     confirmed.append(branch)
             confirmed = list({b[2].id: b for b in confirmed}.values())
-            reused = [b for b in allowed if previous and b[3]['ids'] == previous['ids']
-                      and b[3]['names'] == previous['names']]
-            # A deeper branch can expose several contractor ancestors. Prefer
-            # matching the actual Excel company, then require a unique parent.
-            reused = list({b[2].id: b for b in sorted(
-                reused, key=lambda b: _company(b[1].name) in company_keys)}.values())
             selected, mode = None, 'unresolved'
-            if (len(reused) == 1 and _verified(index, root, reused[0])
-                    and (previous['mode'] == 'operator'
-                         or not replacing and exact == reused and not ambiguous_scope
-                         and not _scope_for(record, filename, reused[0]))):
-                selected, mode = reused[0], 'remembered'
-            elif len(confirmed) == 1 and not previous and not replacing:
+            if options.remembers(previous):
+                selected, mode = options.get(previous['ids'][-1]), 'remembered'
+            elif (len(confirmed) == 1 and not previous and not replacing
+                  and not options.current):
                 selected, mode = confirmed[0], 'operator'
-            elif (len(exact) == 1 and not previous and not replacing and not ambiguous_scope
+            elif (len(exact) == len(related) == 1 and not previous and not replacing
                   and _standard_branch(exact[0])
-                  and not _scope_for(record, filename, exact[0])
-                  and _verified(index, root, exact[0])):
+                  and not _scope_for(record, pattern, exact[0])):
                 selected, mode = exact[0], 'automatic'
-            else:
-                candidates = sorted({b[2].id: b for b in [*related, *exact]}.values(),
-                                    key=lambda b: b[3]['names'])
-                if record['url_class'] == 'EMPTY' and can_ask:
-                    manual = []
-                    if (record['contractor'] not in rules.contractors
-                            and not families(record['contractor']) and observed_folder is None):
-                        manual = [b for b in allowed if
-                                  _office(b[0].name) == _office(expected_office)]
-                    selected = _choose(record, filename, candidates, ask, index=index, root=root,
-                                       manual=[b for b in manual
-                                               if b[2].id not in {c[2].id for c in candidates}])
+            elif record['url_class'] == 'EMPTY' and can_ask:
+                selected = _choose(record, filename, related, ask, index=index, root=root,
+                                   current=options.current, previous=previous,
+                                   manual=list(options.manual.values()) if not observed_folder
+                                   else [])
                 if selected:
                     mode = 'operator'
+                    # A choice based on a PDF must not widen a pair-wide rule.
+                    if key == pair and filename_scope:
+                        key = pattern_key
             entry = None
             if selected:
-                entry = {**selected[3], 'mode': previous['mode'] if mode == 'remembered' else mode}
+                entry = {**selected[3], 'mode': previous['mode'] if mode == 'remembered' else mode,
+                         'choices': options.fingerprint()}
                 saved[key] = entry
-                chosen_branches[key] = selected
-            decisions[key] = entry
+                chosen_branches[decision] = selected
+            decisions[decision] = entry
             log.append({'office': record['office'], 'contractor': record['contractor'],
                         'filename': filename, 'mode': mode, 'route': entry})
-        if (entry := decisions[key]) is not None:
-            # Fill must use the observed PDF in the selected branch. A remote document
-            # under a different branch is never an implicit route approval.
-            if observed_folder is not None:
-                target = index.child(entry['ids'][-1], '{month:' + record['month'] + '}')
-                if target.folder_id != observed_folder:
-                    continue
+        if (entry := decisions[decision]) is None:
+            if options.current or previous or len(options.choices) > 1:
+                learned[rules.record_key(record)] = {'error': 'AMBIGUOUS_ROUTE'}
+        else:
+            # Never fall back to a configured branch when a remote PDF is
+            # elsewhere. Recovery resolves and verifies this exact chosen parent.
             learned[rules.record_key(record)] = {'root_id': rules.root_id,
                 'components': [*entry['names'], '{month:' + record['month'] + '}'],
                 'verified_in_sarex': False, 'discovered_route': {
-                    'pattern': _pattern(filename, record['number']),
+                    'pattern': pattern,
                     'parent_id': entry['ids'][-1], 'mode': entry['mode'],
-                    'scope': _scope_for(record, filename, chosen_branches[key]),
-                    'replaces_missing_parent': replacing}}
+                    'scope': _scope_for(record, pattern, chosen_branches[decision]),
+                    'pair_only': key == pair,
+                    'alternate_parents': sorted(options.choices.keys() - {entry['ids'][-1]}),
+                    'replaces_missing_parent': options.replacing}}
     return replace(config, routes={**config.routes, kind: replace(rules, discovered=learned)}), log
 
 
 def prepare(config, registry, index, entries, store, ask):
     if not completed_tree(index):
         return config, []
-    rules = config.routes[registry['registry_type']]
-    root = int(rules.root_id)
-    candidates = (record for record in registry['records'] if record.get('url_class') == 'EMPTY')
-    for record in candidates:
-        proposal, error = rules.propose(record)
-        if error in MISSING_RULES or (proposal and _missing_parent(
-                index, root, proposal, record['month'])):
-            break
-    else:
-        return config, []
     try:
         with store.locked() as saved:
-            result, log = discover(config, registry, index, entries, saved, ask)
-    except (OSError, ValidationError, subprocess.SubprocessError):
-        print('Локальный словарь маршрутов недоступен. Используются согласованные правила.')
-        return config, []
-    return result, log
+            return discover(config, registry, index, entries, saved, ask)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValidationError('Словарь маршрутов занят или недоступен. '
+                              'Проверьте доступ и повторите проверку.') from exc

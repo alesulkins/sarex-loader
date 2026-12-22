@@ -42,6 +42,14 @@ def calendar_month(name):
     return None
 
 
+def calendar_folder(name):
+    """Keep legacy labels such as '0.Январь-июнь 2025' out of contractor choices."""
+    if calendar_month(name):
+        return True
+    return bool(re.search(r'\b\d{4}\b', name)
+                and set(re.findall(r'[а-яё]+', name.casefold())).intersection(MONTHS))
+
+
 def grouped_month_name(root_id, parent_id, month):
     """Customer-confirmed historical VK period, never infer groups from folder names."""
     if (str(root_id) == '2067117' and parent_id == 4767813
@@ -74,14 +82,16 @@ def tree_component(value):
 
 
 def company_key(value):
-    """Pending branches only: legal prefix, quotes, case and spacing; retain all scopes.
+    """Company components only: legal prefix, quotes, case, spacing and exact aliases.
 
     Never strip parenthesized project qualifiers, abbreviate companies or merge tokens
     by substring. A collision always blocks resolution.
     """
     value = value.casefold().replace('"', '').replace('«', '').replace('»', '')
     value = re.sub(r'^ооо +', '', value)
-    return value.replace(' ', '')
+    value = value.replace(' ', '')
+    # Treat simultaneous folders with the two approved spellings as a collision.
+    return 'ермссибири' if value == 'ерсмсибири' else value
 
 
 def _aliases(mapping):
@@ -142,7 +152,10 @@ class FolderRules:
         for layout in self.layouts:
             if (type(layout) is not dict
                     or not {'office', 'contractor', 'components'} <= layout.keys()
-                    or layout.keys() - {'office', 'contractor', 'components', 'months'}
+                    or layout.keys() - {'office', 'contractor', 'components', 'months',
+                                        'other_months'}
+                    or ('other_months' in layout and (
+                        layout['other_months'] is not True or 'months' in layout))
                     or layout['office'] not in self.offices.values()
                     or layout['contractor'] not in self.contractors.values()):
                 raise ValidationError('ROUTING_LAYOUTS_INVALID')
@@ -172,33 +185,41 @@ class FolderRules:
             'sheet', 'row', 'id_key', 'number', 'date', 'office', 'contractor', 'month'))
 
     def propose(self, record: dict) -> tuple[dict | None, str | None]:
-        proposal, error = self._propose(record)
+        proposal, error = self.base_route(record)
         if learned := self.discovered.get(self.record_key(record)):
+            if learned.get('error'):
+                return None, learned['error']
             if (error in {'OFFICE_MAPPING_MISSING', 'CONTRACTOR_MAPPING_MISSING',
                           'ROUTE_NOT_CONFIGURED'}
-                    or proposal and learned.get('discovered_route', {}).get(
-                        'replaces_missing_parent')):
+                    or proposal and learned.get('discovered_route')):
                 return learned, None
         return proposal, error
 
-    def _propose(self, record: dict) -> tuple[dict | None, str | None]:
+    def base_route(self, record: dict, *, template=False) -> tuple[dict | None, str | None]:
+        """Resolve configuration only. A template excludes date-specific exceptions."""
         office, contractor, month = (record.get(k) for k in ('office', 'contractor', 'month'))
         if not isinstance(office, str) or office not in self.offices:
             return None, 'OFFICE_MAPPING_MISSING'
         if not isinstance(contractor, str) or contractor not in self.contractors:
             return None, 'CONTRACTOR_MAPPING_MISSING'
-        if not isinstance(month, str) or not re.fullmatch(r'[0-9]{4}-(0[1-9]|1[0-2])', month):
+        if template:
+            month = '{month}'
+        elif not isinstance(month, str) or not re.fullmatch(r'[0-9]{4}-(0[1-9]|1[0-2])', month):
             return None, 'INVALID_MONTH'
         if self.layouts:
             layouts = [r for r in self.layouts if r['office'] == self.offices[office]
                        and r['contractor'] == self.contractors[contractor]
                        and ('months' not in r or month in r['months'])]
+            # Only an explicit fallback yields to a dated rule. Ordinary overlaps
+            # remain ambiguous, regardless of the order of the layouts.
+            if len(layouts) > 1 and any('months' in r for r in layouts):
+                layouts = [r for r in layouts if not r.get('other_months')]
             if len(layouts) != 1:
                 return None, 'AMBIGUOUS_ROUTE' if layouts else 'ROUTE_NOT_CONFIGURED'
             values = {'{office}': self.offices[office],
                       '{contractor}': self.contractors[contractor],
                       '{company}': '{company:' + self.contractors[contractor] + '}',
-                      '{month}': '{month:' + month + '}'}
+                      '{month}': month if template else '{month:' + month + '}'}
             return {'root_id': self.root_id,
                     'components': [values.get(p, p) for p in layouts[0]['components']],
                     'verified_in_sarex': False}, None
